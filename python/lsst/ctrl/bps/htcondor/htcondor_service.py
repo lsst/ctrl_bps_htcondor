@@ -70,6 +70,7 @@ from .report_utils import (
     _report_from_path,
     _summary_report,
 )
+from .telemetry_configurator import TelemetryConfigurator
 
 _LOG = logging.getLogger(__name__)
 
@@ -137,6 +138,15 @@ class HTCondorService(BaseWmsService):
             else:
                 configurator.prepare("dagman.conf", prefix=out_prefix)
                 configurator.configure(workflow.dag)
+
+            try:
+                telemetry_configurator = TelemetryConfigurator(config)
+            except KeyError:
+                _LOG.debug("No telemetry section found in BPS config; skipping telemetry setup.")
+            else:
+                telemetry_configurator.prepare(prefix=out_prefix)
+                telemetry_configurator.validate(prefix=out_prefix)
+                telemetry_configurator.configure(workflow.dag)
 
         with time_this(
             log=_LOG, level=logging.INFO, prefix=None, msg="Completed writing out HTCondor workflow"
@@ -605,6 +615,13 @@ class HTCondorService(BaseWmsService):
         Submit directory may not yet exist when this is called.
         """
         # Some early config sanity checks
+        try:
+            telemetry_configurator = TelemetryConfigurator(self.config)
+        except KeyError:
+            pass
+        else:
+            telemetry_configurator.check()
+
         found, value = self.config.search("bpsMakeCommand")
         bps_make_command = value if found else True
         if not bps_make_command:
