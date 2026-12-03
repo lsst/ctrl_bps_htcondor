@@ -46,6 +46,12 @@ from lsst.ctrl.bps import (
 )
 from lsst.ctrl.bps.bps_utils import create_count_summary
 
+from .constants import (
+    BPS_EXIT_HOLD_CODE,
+    BPS_EXIT_HOLD_SUBCODE,
+    HTC_JOB_OUT_OF_RESOURCES,
+    HTC_MEMORY_HOLD_SUBCODES,
+)
 from .lssthtc import (
     HTCDag,
     HTCJob,
@@ -60,6 +66,29 @@ _LOG = logging.getLogger(__name__)
 DEFAULT_HTC_EXEC_PATT = ".*worker.*"
 """Default pattern for searching execute machines in an HTCondor pool.
 """
+
+
+def _memory_hold_expr(prefix: str = "") -> str:
+    """Return a ClassAd expression true if a job was held for memory.
+
+    Parameters
+    ----------
+    prefix : `str`, optional
+        Prefix of the hold attributes, e.g. ``"Last"`` to test
+        ``LastHoldReasonCode`` and ``LastHoldReasonSubCode``.
+
+    Returns
+    -------
+    expr : `str`
+        Parenthesized expression.  Uses ``=?=`` so it is false, not
+        undefined, when the attributes aren't set.
+    """
+    code, subcode = f"{prefix}HoldReasonCode", f"{prefix}HoldReasonSubCode"
+    htcondor_subcodes = " || ".join(f"{subcode} =?= {value}" for value in HTC_MEMORY_HOLD_SUBCODES)
+    return (
+        f"({code} =?= {HTC_JOB_OUT_OF_RESOURCES} && ({htcondor_subcodes}) "
+        f"|| {code} =?= {BPS_EXIT_HOLD_CODE} && {subcode} =?= {BPS_EXIT_HOLD_SUBCODE})"
+    )
 
 
 def _create_job(subdir_template, cached_values, generic_workflow, gwjob, out_prefix):
@@ -112,7 +141,7 @@ def _create_job(subdir_template, cached_values, generic_workflow, gwjob, out_pre
         '". Handling job as if it has gone over memory limit.") : '
         'strcat("Job exit code (", string(ExitCode), ") > 128. '
         'Handling job as if it has gone over memory limit.")',
-        "on_exit_hold_subcode": "34",
+        "on_exit_hold_subcode": f"{BPS_EXIT_HOLD_SUBCODE}",
     }
 
     htc_job_cmds.update(_translate_job_cmds(cached_values, generic_workflow, gwjob))
@@ -763,10 +792,7 @@ def _create_periodic_release_expr(
 
     mem_expr = ""
     if memory and multiplier and multiplier > 1 and limit:
-        was_mem_exceeded = (
-            "(HoldReasonCode =?= 34 && HoldReasonSubCode =?= 0 "
-            "|| HoldReasonCode =?= 3 && HoldReasonSubCode =?= 34)"
-        )
+        was_mem_exceeded = _memory_hold_expr()
         was_below_limit = f"min({{int({memory} * pow({multiplier}, NumJobStarts - 1)), {limit}}}) < {limit}"
         mem_expr = f"{was_mem_exceeded} && {was_below_limit}"
 
@@ -824,10 +850,8 @@ def _create_periodic_remove_expr(memory, multiplier, limit):
     if memory and multiplier and multiplier > 1 and limit:
         mem_limit_expr = f"min({{int({memory} * pow({multiplier}, NumJobStarts - 1)), {limit}}}) == {limit}"
 
-        mem_expr = (  # Add || here so only added if adding memory expr
-            " || ((HoldReasonCode =?= 34 && HoldReasonSubCode =?= 0 "
-            f"|| HoldReasonCode =?= 3 && HoldReasonSubCode =?= 34) && {mem_limit_expr})"
-        )
+        # Add || here so only added if adding memory expr
+        mem_expr = f" || ({_memory_hold_expr()} && {mem_limit_expr})"
 
     expr = f"{is_held} && ({is_retry_disallowed}{mem_expr})"
     return expr
@@ -859,11 +883,7 @@ def _create_request_memory_expr(memory, multiplier, limit):
     # Also, 'Last*' job ClassAds attributes are UNDEFINED when a job is
     # initially put in the job queue. The special comparison operators ensure
     # that all comparisons below will evaluate to FALSE in this case.
-    was_mem_exceeded = (
-        "LastJobStatus =?= 5 "
-        "&& (LastHoldReasonCode =?= 34 && LastHoldReasonSubCode =?= 0 "
-        "|| LastHoldReasonCode =?= 3 && LastHoldReasonSubCode =?= 34)"
-    )
+    was_mem_exceeded = f"LastJobStatus =?= 5 && {_memory_hold_expr('Last')}"
 
     # If job runs the first time or was held for reasons other than exceeding
     # the memory, set the required memory to the requested value or use
