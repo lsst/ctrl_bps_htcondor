@@ -42,8 +42,8 @@ HTC_JOB_OUT_OF_RESOURCES = 34
 
 HTC_MEMORY_HOLD_SUBCODES = (0, 102)
 """HoldReasonSubCodes HTCondor uses with `HTC_JOB_OUT_OF_RESOURCES` when a job
-exceeds its memory.  Late 24.0 releases changed it from 0 to 102 to tell
-memory (102) and disk (104) apart; 0 is kept for older pools.  Disk holds are
+exceeds its memory. Newer HTCondor releases changed it from 0 to 102 to tell
+memory (102) and disk (104) apart; 0 is kept for older pools. Disk holds are
 deliberately not included: more memory doesn't help them.
 """
 

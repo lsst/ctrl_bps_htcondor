@@ -112,6 +112,9 @@ showcontent = true
 write_to = "python/lsst/ctrl/bps/htcondor/version.py"
 
 [tool.pytest.ini_options]
+markers = [
+    "htcondor_live: submits real workflows to a live HTCondor pool (needs CTRL_BPS_HTCONDOR_LIVE_TESTS)",
+]
 
 [tool.pydocstyle]
 convention = "numpy"
