@@ -1,0 +1,1 @@
+Added support for sending log messages of the jobs in the workflow to a log aggregation system (e.g., Grafana Loki) with a log collector (e.g., Fluent Bit).
