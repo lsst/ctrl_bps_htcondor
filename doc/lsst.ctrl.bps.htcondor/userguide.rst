@@ -516,6 +516,256 @@ existing file.
 
 .. __: https://htcondor.readthedocs.io/en/latest/codes-other-values/glossary.html#term-Glidein
 
+.. _htc-plugin-telemetry:
+
+Collecting telemetry data
+-------------------------
+
+The plugin can send the log messages of the payload jobs in your workflow to
+a log aggregation system such as `Grafana Loki`_ using a log collector.  The
+plugin does not depend on any particular log collector; it uses `Fluent
+Bit`_ by default and in the examples below, but you can use any other (see
+`Using a different log collector`_).
+
+In this section, a *payload job* is a job of your workflow, i.e., the
+command running a part of your pipeline, which writes the log messages.
+An *HTCondor job* is the job HTCondor runs on an execution machine to run
+a payload job.  The messages from a payload job are sent once its HTCondor
+job finishes, i.e., not in real time.  The log collector runs on the machine
+you submitted the workflow from, not on the machines executing the HTCondor
+jobs, so you don't need to make it available there.
+
+To collect telemetry data, follow the steps below.
+
+#. Make sure the log collector is installed on the machine you submit the
+   workflow from.
+
+#. Make the payload jobs write their log messages to a file in JSON format.
+   To do so, add ``--log-file payload-log.json`` to the value of
+   ``defaultPreCmdOpts`` in your submit YAML.  For example:
+
+   .. code-block:: YAML
+
+      defaultPreCmdOpts: "--log-level=VERBOSE --no-log-tty --log-file payload-log.json"
+
+   Here, ``--no-log-tty`` stops the messages from also being written to the
+   terminal, i.e., to the standard output and error files of the HTCondor
+   job, so they are only written to the JSON log file.  Keep any other
+   options you are already using.  Note that:
+
+   * The file name must end with ``.json``, otherwise the messages will not
+     be written in JSON format.
+   * It must be a plain file name, not a path.
+   * It must match the value of ``telemetryLogFile`` (``payload-log.json`` by
+     default, see below).
+   * If your submit YAML sets any of the command-specific options (e.g.,
+     ``runPreCmdOpts``) without referring to ``{defaultPreCmdOpts}``, add the
+     option there as well.
+
+   This step is your responsibility; the plugin does not modify the commands
+   run by the payload jobs.  If a payload job does not write the file,
+   nothing is sent for it.
+
+#. Add the ``telemetry`` section to your submit YAML.  Its presence enables
+   collecting telemetry data.  It must define ``telemetryCommand``, the
+   command running the log collector.  It is **required**; there is no
+   default value.  BPS runs the command for every payload job once its
+   HTCondor job finishes.  The command runs from the submit directory, with
+   the absolute path to the log file of the payload job (which HTCondor
+   transfers back to the submit directory) in the ``BPS_TLM_LOG`` environment
+   variable.  BPS checks that the command exists when you submit the
+   workflow.
+
+   How you configure the log collector depends on whether it needs
+   a configuration file:
+
+   * If it needs one, set ``telemetryConfigFile`` to the name of the file
+     and refer to it in the command as ``{telemetryConfigFile}``.  When you
+     submit the workflow, BPS writes the configuration, i.e., the value of
+     ``telemetryConfig``, to this file in the submit directory.  For example:
+
+     .. code-block:: YAML
+
+        telemetry:
+          telemetryConfigFile: fluent-bit.yaml
+          telemetryCommand: /opt/fluent-bit/bin/fluent-bit -c {telemetryConfigFile}
+
+     Unless you set ``telemetryConfig`` yourself, BPS uses its default value
+     (see below): a Fluent Bit configuration sending the messages to
+     a Grafana Loki instance running on the machine you submit the workflow
+     from (``localhost:3100``, without TLS and authentication) and adding
+     them to the log stream with the label ``job=bps``.
+
+   * If it doesn't need one, e.g., when you configure it entirely with
+     command-line options, leave ``telemetryConfigFile`` unset.  BPS then
+     writes no configuration file and ignores ``telemetryConfig``.  For
+     example, to send the messages to the same Loki instance as above
+     with Fluent Bit configured on the command line:
+
+     .. code-block:: YAML
+
+        telemetry:
+          telemetryCommand: >-
+            /opt/fluent-bit/bin/fluent-bit
+            -R /etc/fluent-bit/parsers.conf
+            -i tail -p path=${BPS_TLM_LOG} -p parser=json
+            -p read_from_head=true -p exit_on_eof=true
+            -o loki -p host=localhost -p port=3100 -p labels=job=bps
+
+     Here, ``-R`` loads the parser definitions which come with Fluent Bit so
+     the ``json`` parser can turn each line of the log file into a record.
+     Unlike the default value of ``telemetryConfig``, this parser does not
+     take the time of a record from its ``asctime`` field, so the record gets
+     the time it was read instead.  Fluent Bit expands ``${BPS_TLM_LOG}``
+     itself; see `Using a different log collector`_ for other log
+     collectors.
+
+#. If you let BPS write the configuration file and want to send the messages
+   elsewhere, copy the default value of ``telemetryConfig`` to the
+   ``telemetry`` section and replace its ``pipeline.outputs`` section.  For
+   example, to send the messages to a remote Loki instance:
+
+   .. code-block:: YAML
+
+      telemetry:
+        telemetryConfigFile: fluent-bit.yaml
+        telemetryCommand: /opt/fluent-bit/bin/fluent-bit -c {telemetryConfigFile}
+        telemetryConfig: |
+          # The default value of telemetryConfig (see below), without
+          # its outputs, goes here.
+          ...
+            outputs:
+              - name: loki
+                match: "*"
+                host: loki.example.org
+                port: 443
+                tls: on
+                http_user: ${LOKI_USER}
+                http_passwd: ${LOKI_PASSWORD}
+                labels: job=bps
+                line_format: json
+
+   If the Loki instance is multi-tenant, also set ``tenant_id``.
+
+The default value of ``telemetryConfig`` is:
+
+.. literalinclude:: ../../python/lsst/ctrl/bps/htcondor/etc/htcondor_defaults.yaml
+   :language: YAML
+   :start-after: telemetryConfig: |
+   :end-before: # End of telemetryConfig.
+   :dedent: 2
+
+The messages are sent as they are: every line of the log file becomes
+a log line in Loki, i.e., the same JSON object as in the file.  The time of
+a log line is taken from its ``asctime`` field.  All messages go to the
+same log stream, with the label ``job=bps``.  Here, ``job`` is only a label
+name commonly used in Loki; it is not related to the payload jobs or the
+HTCondor jobs.  Use Loki's ``json`` parser in your queries to filter the
+messages by their fields, e.g.:
+
+.. code-block::
+
+   {job="bps"} | json | levelname="WARNING"
+
+You can add more labels to the stream, but keep their values few, e.g., do
+not use a label for the run name or the name of a payload job.  Loki
+indexes every distinct set of labels as a separate stream, so labels with
+many values make it slower.
+
+.. warning::
+
+   Fluent Bit accepts a configuration without any outputs, but then it
+   silently discards all messages.  Its dry run does not detect that, so make
+   sure your configuration has the outputs.
+
+Besides changing the outputs, you can modify the configuration in other ways
+(e.g., to add filters) as long as it meets the requirements listed in
+`Using a different log collector`_.
+
+.. note::
+
+   Environment variables (``${VAR}``) in the telemetry settings are left for
+   the log collector (or the shell running the command) to expand when it
+   runs, using the environment you submitted the workflow from.  Use them for
+   credentials so they are not written to the submit directory.  BPS variables
+   (``{var}``), on the other hand, are replaced when you submit the workflow.
+   Hence, avoid using braces for other purposes in ``telemetryConfig`` (e.g.,
+   the flow style mappings of YAML, ``{key: value}``).
+
+Other settings you may find useful:
+
+* ``telemetryCheckCommand``: the command checking the log collector
+  configuration when you submit the workflow.  Like ``telemetryCommand``, it
+  runs from the submit directory, with ``BPS_TLM_LOG`` pointing to an empty
+  file.  If it fails, BPS stops the submission and shows its output.  Defaults
+  to ``{telemetryCommand} --dry-run``, i.e., a dry run of Fluent Bit.  Set it
+  to ``""`` to skip the check.
+* ``telemetryConfigFile``: the name of the file in the submit directory the
+  log collector configuration (``telemetryConfig``) is written to.  It must
+  be a plain file name, not a path, different from ``telemetryLogFile`` and
+  ``telemetry_settings.sh`` (a file BPS writes for the POST script).  Not set
+  by default, i.e., no configuration file is written and ``telemetryConfig``
+  is ignored (e.g., for a log collector configured on the command line).
+* ``telemetryLogFile``: the name of the file the payload jobs write their
+  log messages to.  Defaults to ``payload-log.json``.
+* ``telemetryTimeout``: the time limit (in seconds) for sending the messages
+  from a single payload job.  Defaults to 300.
+
+You can put them either in the ``telemetry`` section or at the root level of
+your submit YAML.
+
+The messages from a payload job are sent by a DAGMan POST script which runs
+after its HTCondor job finishes.  To limit the load on the submit machine,
+the plugin sets the maximum number of POST scripts DAGMan runs at the same
+time to 10.  You can change this limit with the
+``DAGMAN_MAX_POST_SCRIPTS`` setting in the ``wmsConfig`` section (see
+`Configuring DAGMan`_).
+
+Sending the messages does not affect the outcome of the HTCondor jobs.  If
+it fails or takes too long, the HTCondor job still succeeds or fails as it
+would without collecting telemetry data.  The output of the log collector is
+saved in ``<job name>.telemetry.out`` in the directory of the HTCondor job in
+the submit directory, next to the log file of the payload job
+(``<job name>.payload-log.json``), where ``<job name>`` is the name of the
+HTCondor job.
+
+If an HTCondor job is retried, the messages from each attempt are sent.  The
+messages from the HTCondor jobs which were running when the workflow was
+canceled are not sent.
+
+Using a different log collector
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+To use a log collector other than Fluent Bit, set ``telemetryCommand`` and
+``telemetryCheckCommand`` accordingly.  If the log collector needs
+a configuration file, provide the configuration in ``telemetryConfig`` and
+set ``telemetryConfigFile``; otherwise, leave ``telemetryConfigFile``
+unset.  The default ``telemetryCheckCommand`` works
+only for Fluent Bit; replace it with a command checking the configuration of
+your log collector or set it to ``""`` to skip the check.  For every
+payload job, BPS runs ``telemetryCommand`` once its HTCondor job finishes:
+
+* from the submit directory, where the configuration (``telemetryConfig``)
+  was written to the file named ``telemetryConfigFile`` (if set),
+* with the absolute path to the log file of the payload job in the
+  ``BPS_TLM_LOG`` environment variable.
+
+The command is not run by a shell, so ``${BPS_TLM_LOG}`` on the command line
+is passed to the log collector as is.  If your log collector does not expand
+environment variables in its command-line options (as Fluent Bit does), run
+it with a shell, e.g., ``sh -c 'collector --input "$BPS_TLM_LOG"'``.
+
+The log collector must:
+
+* read the log file given by ``BPS_TLM_LOG``,
+* exit once it has sent all messages from the file (e.g., for Fluent Bit's
+  ``tail`` input, set ``read_from_head`` and ``exit_on_eof`` to ``true``).
+  Otherwise, it is stopped after ``telemetryTimeout`` seconds and the
+  messages may be lost.
+
+A non-zero exit code of the command is reported as a warning in
+``<job name>.telemetry.out``.
+
 .. _htc-plugin-releasing:
 
 Releasing held jobs
@@ -741,6 +991,8 @@ complete your run.
 .. _bps submit: https://pipelines.lsst.io/v/weekly/modules/lsst.ctrl.bps/quickstart.html#submitting-a-run
 .. _ctrl_bps: https://github.com/lsst/ctrl_bps
 .. _ctrl_execute: https://github.com/lsst/ctrl_execute
+.. _Fluent Bit: https://docs.fluentbit.io/
+.. _Grafana Loki: https://grafana.com/docs/loki/latest/
 .. _condor_q: https://htcondor.readthedocs.io/en/latest/man-pages/condor_q.html
 .. _condor_qedit: https://htcondor.readthedocs.io/en/latest/man-pages/condor_qedit.html
 .. _condor_release: https://htcondor.readthedocs.io/en/latest/man-pages/condor_release.html
