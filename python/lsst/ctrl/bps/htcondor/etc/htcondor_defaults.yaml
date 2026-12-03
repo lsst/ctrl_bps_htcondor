@@ -84,6 +84,10 @@ wmsConfig:
   # nested DAGs automatically.
   DAGMAN_GENERATE_SUBDAG_SUBMITS: true
 
+  # The maximum number of POST scripts DAGMan runs at the same time on the
+  # access point (e.g. the scripts sending telemetry data).
+  DAGMAN_MAX_POST_SCRIPTS: 10
+
 # Needs to be true for plain SLAC submissions.
 bpsMakeCommand: true
 
@@ -130,6 +134,68 @@ postEnvSetup: ""
 jobInitDir: "`pwd`"
 jobLogDir: "{jobInitDir}"
 jobCleanup: ""
+
+# Telemetry (optional, enabled by the "telemetry" section). The settings below
+# are intentionally not in the "telemetry" section as its presence enables
+# telemetry.
+#
+# The name of the file the payload writes its logs to (in JSON format).
+telemetryLogFile: payload-log.json
+# The time limit (in seconds) for sending the records from a single log.
+telemetryTimeout: 300
+# The command checking the log collector configuration when the workflow is
+# submitted. By default, a dry run of Fluent Bit (run by "telemetryCommand").
+# Override it when using a different log collector; set it to "" to skip the
+# check.
+telemetryCheckCommand: "{telemetryCommand} --dry-run"
+# The name of the file, in the submit directory, the log collector
+# configuration is written to. Refer to it in "telemetryCommand" (and
+# "telemetryCheckCommand"), e.g.,
+#
+#   /opt/fluent-bit/bin/fluent-bit -c {telemetryConfigFile}
+#
+# as the commands run from the submit directory. Not set by default, i.e., no
+# configuration file is written and "telemetryConfig" is ignored (e.g. when
+# the log collector is configured on the command line).
+telemetryConfigFile: ""
+# The configuration of the log collector run by the DAGMan POST script of
+# every payload job. Any log collector can be used. By default, it is Fluent
+# Bit which reads the payload log given by the BPS_TLM_LOG environment
+# variable (set by the POST script), parses its records (JSON objects)
+# without modifying them, and sends them to an OpenSearch instance running on
+# the access point. To send the records elsewhere, override it with a copy
+# with a different "pipeline.outputs" section. Used only if
+# "telemetryConfigFile" is set.
+#
+# BPS replaces {...} with the values of BPS variables when the workflow is
+# submitted, so avoid braces for other purposes (e.g. the flow style of YAML).
+telemetryConfig: |
+  service:
+    flush: 1
+  parsers:
+    - name: bps_payload_log
+      format: json
+      time_key: asctime
+      time_format: "%Y-%m-%dT%H:%M:%S.%LZ"
+      time_keep: on
+  pipeline:
+    inputs:
+      - name: tail
+        tag: bps.payload
+        path: ${BPS_TLM_LOG}
+        parser: bps_payload_log
+        read_from_head: true
+        # Required: makes Fluent Bit exit once the whole log was read.
+        exit_on_eof: true
+    outputs:
+      - name: opensearch
+        match: "*"
+        host: localhost
+        port: 9200
+        index: bps
+        # Required by OpenSearch 2.0 and later.
+        suppress_type_name: on
+# End of telemetryConfig.
 
 # Special slot on K8 AP node for running preparePayloadWorkflow
 site:

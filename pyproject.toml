@@ -65,7 +65,7 @@ where = ["python"]
 zip-safe = true
 
 [tool.setuptools.package-data]
-"lsst.ctrl.bps.htcondor" = ["etc/*.yaml", "final_post.sh"]
+"lsst.ctrl.bps.htcondor" = ["etc/*.yaml", "final_post.sh", "telemetry_post.sh"]
 
 [tool.setuptools.dynamic]
 version = { attr = "lsst_versions.get_lsst_version" }
