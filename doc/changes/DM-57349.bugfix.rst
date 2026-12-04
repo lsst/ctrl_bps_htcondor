@@ -1,0 +1,1 @@
+Fixed automatic release and memory scaling of jobs held for exceeding memory.  Newer HTCondor versions set ``HoldReasonSubCode`` to 102 instead of 0, which the ``periodic_release``, ``periodic_remove`` and ``request_memory`` expressions didn't recognize, so those jobs stayed held.
