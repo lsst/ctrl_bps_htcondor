@@ -34,7 +34,12 @@ schedd can be reached (like daf_butler's tests skip without Postgres). Use
 doesn't enforce memory limits fails the cgroup memory tests instead (on a
 pool without Linux execute nodes they skip).
 
-Run with, for example::
+Run them with the rest of the tests (``tests/SConscript`` forwards the
+variables the live tests need)::
+
+    CTRL_BPS_HTCONDOR_LIVE_TESTS=1 scons
+
+or on their own, for example::
 
     CTRL_BPS_HTCONDOR_LIVE_TESTS=1 pytest -v tests/test_live_htcondor.py
 

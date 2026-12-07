@@ -1,4 +1,17 @@
 # -*- python -*-
-from lsst.sconsUtils import scripts
+import os
+
+from lsst.sconsUtils import env, scripts
 
 scripts.BasicSConscript.tests(pyList=[])
+
+# The live HTCondor tests (test_live_htcondor.py) are opt-in.  scons passes
+# only an allowlist of environment variables to the tests, so forward the
+# ones that turn them on and point HTCondor at a pool, but only when the live
+# tests were asked for: the mocked tests must not depend on the user's pool.
+# HOME isn't needed: HTCondor finds ~/.condor/user_config through the password
+# database, not $HOME.
+if os.environ.get("CTRL_BPS_HTCONDOR_LIVE_TESTS"):
+    for name, value in os.environ.items():
+        if name.startswith(("CTRL_BPS_HTCONDOR_LIVE_", "_CONDOR_")) or name == "CONDOR_CONFIG":
+            env["ENV"][name] = value
