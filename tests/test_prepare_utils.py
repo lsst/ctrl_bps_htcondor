@@ -34,6 +34,7 @@ import unittest
 from copy import deepcopy
 from unittest.mock import patch
 
+from htcondor2 import classad
 from networkx import is_isomorphic
 
 from lsst.ctrl.bps import (
@@ -136,7 +137,8 @@ class TranslateJobCmdsTestCase(unittest.TestCase):
         htc_commands = prepare_utils._translate_job_cmds(self.cached_vals, None, gwjob)
         release = (
             "JobStatus == 5 && NumJobStarts <= JobMaxRetries && "
-            "(HoldReasonCode =?= 12 || (HoldReasonCode =?= 34 && HoldReasonSubCode =?= 0 || "
+            "(HoldReasonCode =?= 12 || (HoldReasonCode =?= 34 && "
+            "(HoldReasonSubCode =?= 0 || HoldReasonSubCode =?= 102) || "
             "HoldReasonCode =?= 3 && HoldReasonSubCode =?= 34) && "
             "min({int(2048 * pow(2, NumJobStarts - 1)), 32768}) < 32768)"
         )
@@ -625,7 +627,8 @@ class CreatePeriodicReleaseExprTestCase(unittest.TestCase):
         truth = (
             "JobStatus == 5 && NumJobStarts <= JobMaxRetries && "
             "(HoldReasonCode =?= 12 || "
-            "(HoldReasonCode =?= 34 && HoldReasonSubCode =?= 0 || "
+            "(HoldReasonCode =?= 34 && "
+            "(HoldReasonSubCode =?= 0 || HoldReasonSubCode =?= 102) || "
             "HoldReasonCode =?= 3 && HoldReasonSubCode =?= 34) && "
             "min({int(2048 * pow(2, NumJobStarts - 1)), 32768}) < 32768)"
         )
@@ -652,7 +655,8 @@ class CreatePeriodicReleaseExprTestCase(unittest.TestCase):
         results = prepare_utils._create_periodic_release_expr(2048, 2, 32768, "True")
         truth = (
             "JobStatus == 5 && NumJobStarts <= JobMaxRetries && "
-            "(HoldReasonCode =?= 12 || (HoldReasonCode =?= 34 && HoldReasonSubCode =?= 0 || "
+            "(HoldReasonCode =?= 12 || (HoldReasonCode =?= 34 && "
+            "(HoldReasonSubCode =?= 0 || HoldReasonSubCode =?= 102) || "
             "HoldReasonCode =?= 3 && HoldReasonSubCode =?= 34) && "
             "min({int(2048 * pow(2, NumJobStarts - 1)), 32768}) < 32768 || "
             "HoldReasonCode =!= 1 && True)"
@@ -680,11 +684,74 @@ class CreatePeriodicRemoveExprTestCase(unittest.TestCase):
         results = prepare_utils._create_periodic_remove_expr(2048, 2, 32768)
         truth = (
             "JobStatus == 5 && (NumJobStarts > JobMaxRetries || "
-            "((HoldReasonCode =?= 34 && HoldReasonSubCode =?= 0 || "
+            "((HoldReasonCode =?= 34 && "
+            "(HoldReasonSubCode =?= 0 || HoldReasonSubCode =?= 102) || "
             "HoldReasonCode =?= 3 && HoldReasonSubCode =?= 34) && "
             "min({int(2048 * pow(2, NumJobStarts - 1)), 32768}) == 32768))"
         )
         self.assertEqual(results, truth)
+
+
+class MemoryHoldExprTestCase(unittest.TestCase):
+    """Evaluate the memory-scaling expressions against hold codes."""
+
+    # (HoldReasonCode, HoldReasonSubCode) -> whether it means "out of memory".
+    HOLDS = {
+        (34, 0): True,  # HTCondor before late 24.0 releases
+        (34, 102): True,  # HTCondor late 24.0+: memory exceeded
+        (3, 34): True,  # the plugin's own on_exit_hold
+        (34, 104): False,  # disk exceeded: more memory won't help
+        (12, 2): False,  # transfer output failed
+        (1, 0): False,  # held by user
+    }
+
+    def _eval(self, expr, ad_values):
+        ad = classad.ClassAd(ad_values)
+        return classad.ExprTree(expr).eval(ad)
+
+    def testRelease(self):
+        expr = prepare_utils._create_periodic_release_expr(2048, 2, 32768, "")
+        for (code, subcode), is_memory in self.HOLDS.items():
+            with self.subTest(code=code, subcode=subcode):
+                ad = {
+                    "JobStatus": 5,
+                    "NumJobStarts": 1,
+                    "JobMaxRetries": 3,
+                    "HoldReasonCode": code,
+                    "HoldReasonSubCode": subcode,
+                }
+                # Transfer-output holds are released for their own reason.
+                self.assertEqual(self._eval(expr, ad), is_memory or code == 12)
+
+    def testRemoveAtLimit(self):
+        expr = prepare_utils._create_periodic_remove_expr(2048, 2, 4096)
+        for (code, subcode), is_memory in self.HOLDS.items():
+            with self.subTest(code=code, subcode=subcode):
+                ad = {
+                    "JobStatus": 5,
+                    "NumJobStarts": 2,  # already ran with the 4096 limit
+                    "JobMaxRetries": 3,
+                    "HoldReasonCode": code,
+                    "HoldReasonSubCode": subcode,
+                }
+                self.assertEqual(self._eval(expr, ad), is_memory)
+
+    def testRequestMemory(self):
+        expr = prepare_utils._create_request_memory_expr(2048, 2, 32768)
+        for (code, subcode), is_memory in self.HOLDS.items():
+            with self.subTest(code=code, subcode=subcode):
+                ad = {
+                    "LastJobStatus": 5,
+                    "NumJobStarts": 1,
+                    "MemoryUsage": 100,
+                    "LastHoldReasonCode": code,
+                    "LastHoldReasonSubCode": subcode,
+                }
+                self.assertEqual(self._eval(expr, ad), 4096 if is_memory else 2048)
+
+    def testRequestMemoryFirstRun(self):
+        expr = prepare_utils._create_request_memory_expr(2048, 2, 32768)
+        self.assertEqual(self._eval(expr, {"NumJobStarts": 0}), 2048)
 
 
 class HandleJobOutputsTestCase(unittest.TestCase):
