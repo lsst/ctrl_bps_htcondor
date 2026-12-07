@@ -30,6 +30,7 @@
 __all__ = [
     "BPS_EXIT_HOLD_CODE",
     "BPS_EXIT_HOLD_SUBCODE",
+    "HTC_DISK_HOLD_SUBCODE",
     "HTC_JOB_OUT_OF_RESOURCES",
     "HTC_MEMORY_HOLD_SUBCODES",
 ]
@@ -45,6 +46,12 @@ HTC_MEMORY_HOLD_SUBCODES = (0, 102)
 exceeds its memory. Newer HTCondor releases changed it from 0 to 102 to tell
 memory (102) and disk (104) apart; 0 is kept for older pools. Disk holds are
 deliberately not included: more memory doesn't help them.
+"""
+
+HTC_DISK_HOLD_SUBCODE = 104
+"""HoldReasonSubCode HTCondor uses with `HTC_JOB_OUT_OF_RESOURCES` when a job
+exceeds its disk, on the HTCondor releases that use 102 for memory (see
+`HTC_MEMORY_HOLD_SUBCODES`). Such holds are not released automatically.
 """
 
 BPS_EXIT_HOLD_CODE = 3
