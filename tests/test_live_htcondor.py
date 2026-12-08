@@ -43,13 +43,15 @@ or on their own, for example::
 
     CTRL_BPS_HTCONDOR_LIVE_TESTS=1 pytest -v tests/test_live_htcondor.py
 
-Runs are written under ``tests/.live_runs/`` (git-ignored, kept after the
-tests for debugging). Set ``CTRL_BPS_HTCONDOR_LIVE_TMPDIR`` to use another
-directory, e.g. one the execute nodes can see if the pool isn't on this
-machine. It must not be under /tmp, which DAGMan refuses.
+Runs are written under ``tests/.live_runs/<session>/`` (git-ignored), one
+directory per pytest session; the runs of the last 3 sessions are kept, passed
+or failed, for debugging (``CTRL_BPS_HTCONDOR_LIVE_KEEP_SESSIONS`` changes
+that, 0 keeps all; ``scons --clean`` removes them). Set
+``CTRL_BPS_HTCONDOR_LIVE_TMPDIR`` to use another directory, e.g. one the
+execute nodes can see if the pool isn't on this machine. It must not be under
+/tmp, which DAGMan refuses. See ``conftest.py``.
 """
 
-import os
 import re
 import uuid
 from pathlib import Path
@@ -67,9 +69,10 @@ from lsst.ctrl.bps.htcondor.constants import (
 
 from .htc_live_utils import (
     LIVE_ENV_VAR,
-    LIVE_TMPDIR_ENV_VAR,
+    LIVE_SESSION_KEY,
     describe_versions,
     execute_node_systems,
+    live_base_dir,
     live_tests_enabled,
     make_job,
     make_live_config,
@@ -82,16 +85,29 @@ from .htc_live_utils import (
     write_job_script,
 )
 
-DEFAULT_LIVE_DIR = Path(__file__).parent / ".live_runs"
-
 pytestmark = [
     pytest.mark.htcondor_live,
     pytest.mark.skipif(not live_tests_enabled(), reason=f"set {LIVE_ENV_VAR} to run live HTCondor tests"),
 ]
 
 
-def _live_base() -> Path:
-    return Path(os.environ.get(LIVE_TMPDIR_ENV_VAR, DEFAULT_LIVE_DIR))
+@pytest.fixture(scope="session")
+def live_session_dir(pytestconfig) -> Path:
+    """Return this pytest session's directory for runs (see conftest.py).
+
+    Parameters
+    ----------
+    pytestconfig : `pytest.Config`
+        The pytest config (pytest fixture).
+
+    Returns
+    -------
+    session_dir : `pathlib.Path`
+        The directory, created if needed.
+    """
+    session_dir = live_base_dir() / pytestconfig.stash[LIVE_SESSION_KEY]
+    session_dir.mkdir(parents=True, exist_ok=True)
+    return session_dir
 
 
 @pytest.fixture(scope="module")
@@ -112,23 +128,22 @@ def live_service():
 
 
 @pytest.fixture
-def live_dirs(request):
+def live_dirs(request, live_session_dir):
     """Make a work dir (submit dirs, job script) and an events dir.
-
-    Not under /tmp: DAGMan refuses to run a DAG whose node log is in /tmp.
-    Work dirs are kept so failed runs can be inspected.
 
     Parameters
     ----------
     request : `pytest.FixtureRequest`
         The requesting test (pytest fixture).
+    live_session_dir : `pathlib.Path`
+        This session's directory for runs (fixture).
 
     Returns
     -------
     dirs : `tuple` [`pathlib.Path`, `pathlib.Path`, `pathlib.Path`]
         Work dir, events dir and job script.
     """
-    base = _live_base()
+    base = live_session_dir
     safe_name = re.sub(r"[^\w.-]", "_", request.node.name)  # no [] from parametrize
     workdir = base / f"{safe_name}_{uuid.uuid4().hex[:8]}"
     workdir.mkdir(parents=True)
@@ -448,7 +463,7 @@ _OOM_CASES = {
 
 
 @pytest.fixture(scope="module")
-def memory_enforcement(live_service):
+def memory_enforcement(live_service, live_session_dir):
     """Check once that the pool holds jobs that exceed their memory.
 
     Fails (not skips) if it doesn't, with the pool's memory settings, so a
@@ -460,6 +475,8 @@ def memory_enforcement(live_service):
     ----------
     live_service : `lsst.ctrl.bps.htcondor.HTCondorService`
         Service for the reachable pool (fixture).
+    live_session_dir : `pathlib.Path`
+        This session's directory for runs (fixture).
 
     Returns
     -------
@@ -472,7 +489,7 @@ def memory_enforcement(live_service):
             "HTCondor enforces memory only on Linux (cgroups); the pool's execute nodes run "
             f"{', '.join(sorted(systems)) or 'nothing'}"
         )
-    probe = probe_memory_enforcement(_live_base() / f"memory_probe_{uuid.uuid4().hex[:8]}")
+    probe = probe_memory_enforcement(live_session_dir / f"memory_probe_{uuid.uuid4().hex[:8]}")
     print(f"\n{probe.describe()}")
     if not probe.enforced:  # pragma: no cover
         pytest.fail(probe.describe())

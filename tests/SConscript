@@ -3,7 +3,14 @@ import os
 
 from lsst.sconsUtils import env, scripts
 
-scripts.BasicSConscript.tests(pyList=[])
+targets = scripts.BasicSConscript.tests(pyList=[])
+
+# Kept runs of the live tests (see DEFAULT_LIVE_DIR in htc_live_utils.py).
+# Only this default directory: a CTRL_BPS_HTCONDOR_LIVE_TMPDIR directory may be
+# shared, so it is left alone.  Only when cleaning: otherwise scons counts the
+# directory as part of tests/, and installing tests/ fails when it's missing.
+if env.GetOption("clean"):
+    env.Clean(targets, ".live_runs")
 
 # The live HTCondor tests (test_live_htcondor.py) are opt-in.  scons passes
 # only an allowlist of environment variables to the tests, so forward the

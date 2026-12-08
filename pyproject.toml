@@ -126,6 +126,19 @@ convention = "numpy"
 # not fit on one line.
 add-ignore = ["D107", "D105", "D102", "D100", "D200", "D205", "D400", "D104"]
 
+[tool.coverage.run]
+# The live HTCondor tests only run against a pool (CTRL_BPS_HTCONDOR_LIVE_TESTS
+# set); otherwise they skip and would count as uncovered lines. Leave them out
+# of coverage unless they run: with the variable set, each pattern gets its
+# value appended and matches nothing. In those files, `# pragma: no cover`
+# marks code that only runs when a live test fails, times out or is
+# interrupted, or that coverage can't measure (end-of-session hooks).
+omit = [
+    "tests/test_live_htcondor.py${CTRL_BPS_HTCONDOR_LIVE_TESTS}",
+    "tests/htc_live_utils.py${CTRL_BPS_HTCONDOR_LIVE_TESTS}",
+    "tests/conftest.py${CTRL_BPS_HTCONDOR_LIVE_TESTS}",
+]
+
 [tool.coverage.report]
 exclude_lines = [
     "pragma: no cover",

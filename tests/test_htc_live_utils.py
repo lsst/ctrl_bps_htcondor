@@ -25,7 +25,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-"""Tests of the live-test helpers that don't need an HTCondor pool.
+"""Tests of the live-test helpers and hooks that don't need an HTCondor pool.
 
 The live tests use these helpers only when something goes wrong (or at the
 end of the session, where coverage doesn't measure), so they're tested here.
@@ -35,23 +35,38 @@ import os
 import re
 import shutil
 import subprocess
+import types
+from pathlib import Path
 
 import pytest
 
 from lsst.ctrl.bps.htcondor.constants import HTC_JOB_OUT_OF_RESOURCES, HTC_MEMORY_HOLD_SUBCODES
 
+from . import conftest, htc_live_utils
 from .htc_live_utils import (
     _PROBE_SCRIPT,
+    _SESSION_NAME_RE,
+    DEFAULT_KEEP_SESSIONS,
     JOB_SCRIPT,
+    LIVE_ENV_VAR,
+    LIVE_KEEP_ENV_VAR,
+    LIVE_SESSION_KEY,
+    LIVE_TMPDIR_ENV_VAR,
     NO_PYTHON_EXIT_CODE,
     MemoryProbe,
     fill_job_script,
+    live_base_dir,
+    live_keep_sessions,
+    prune_live_sessions,
     read_events,
     schedd_version,
     write_job_script,
 )
 
 _CONFIG = {"CGROUP_MEMORY_LIMIT_POLICY": "hard"}
+
+# A live-runs directory that is certainly not under /tmp (never created).
+_NOT_TMP = Path("/nonexistent/bpslive_runs")
 
 
 @pytest.mark.parametrize(
@@ -232,3 +247,201 @@ def test_job_script_times(tmp_path, gnu_date):
     assert len(job.starts) == len(job.ends) == 1, job
     if not gnu_date:
         assert job.starts == job.ends == [1734200000.0], job
+
+
+def test_live_base_dir(monkeypatch):
+    """The base directory comes from the env var, and /tmp is refused.
+
+    Parameters
+    ----------
+    monkeypatch : `pytest.MonkeyPatch`
+        Pytest fixture.
+    """
+    # Not DEFAULT_LIVE_DIR itself: the package may be built under /tmp.
+    monkeypatch.setattr(htc_live_utils, "DEFAULT_LIVE_DIR", _NOT_TMP / "default")
+    monkeypatch.delenv(LIVE_TMPDIR_ENV_VAR, raising=False)
+    assert live_base_dir() == _NOT_TMP / "default"
+    monkeypatch.setenv(LIVE_TMPDIR_ENV_VAR, str(_NOT_TMP / "other"))
+    assert live_base_dir() == _NOT_TMP / "other"
+    for under_tmp in ("/tmp", "/tmp/live_runs"):
+        monkeypatch.setenv(LIVE_TMPDIR_ENV_VAR, under_tmp)
+        with pytest.raises(ValueError, match="can't run under /tmp"):
+            live_base_dir()
+
+
+@pytest.mark.parametrize(("value", "expected"), [("", DEFAULT_KEEP_SESSIONS), (" 5 ", 5), ("0", 0)])
+def test_live_keep_sessions(monkeypatch, value, expected):
+    """The number of kept sessions comes from the env var.
+
+    Parameters
+    ----------
+    monkeypatch : `pytest.MonkeyPatch`
+        Pytest fixture.
+    value : `str`
+        Value of the env var.
+    expected : `int`
+        Number of sessions to keep.
+    """
+    monkeypatch.setenv(LIVE_KEEP_ENV_VAR, value)
+    assert live_keep_sessions() == expected
+
+
+@pytest.mark.parametrize("value", ["-1", "two", "1.5"])
+def test_live_keep_sessions_bad(monkeypatch, value):
+    """A value that isn't a non-negative integer is refused.
+
+    Parameters
+    ----------
+    monkeypatch : `pytest.MonkeyPatch`
+        Pytest fixture.
+    value : `str`
+        Value of the env var.
+    """
+    monkeypatch.setenv(LIVE_KEEP_ENV_VAR, value)
+    with pytest.raises(ValueError, match=LIVE_KEEP_ENV_VAR):
+        live_keep_sessions()
+
+
+@pytest.mark.parametrize(
+    ("keep", "current", "removed"),
+    [
+        # current is the newest: it and the 2 newest others are kept.
+        (3, 4, [0, 1]),
+        # current isn't the newest (clock change): kept, plus 2 newest others.
+        (3, 1, [0, 2]),
+        (1, 4, [0, 1, 2, 3]),
+        (10, 4, []),
+        (0, 4, []),
+    ],
+)
+def test_prune_live_sessions(tmp_path, keep, current, removed):
+    """Only the newest sessions and the current one are kept.
+
+    Parameters
+    ----------
+    tmp_path : `pathlib.Path`
+        Pytest fixture (nothing is submitted, so /tmp is fine).
+    keep : `int`
+        Number of sessions to keep.
+    current : `int`
+        Index of the current session.
+    removed : `list` [`int`]
+        Indices of the sessions that should be removed.
+    """
+    names = [f"session_2026120{day}T120000_abcdef" for day in range(1, 6)]
+    for name in names:
+        (tmp_path / name).mkdir()
+    # Not sessions: never removed.
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "session_file").write_text("")
+
+    result = prune_live_sessions(tmp_path, keep, names[current])
+
+    assert sorted(path.name for path in result) == [names[i] for i in removed]
+    left = {path.name for path in tmp_path.iterdir()}
+    assert left == {"notes", "session_file"} | {n for i, n in enumerate(names) if i not in removed}
+
+
+def test_prune_live_sessions_no_base(tmp_path):
+    """A base directory that doesn't exist yet is not an error.
+
+    Parameters
+    ----------
+    tmp_path : `pathlib.Path`
+        Pytest fixture.
+    """
+    assert prune_live_sessions(tmp_path / "missing", 3, "session_20261201T120000_abcdef") == []
+
+
+def _fake_config(**attrs):
+    """Return a stand-in for `pytest.Config` with its own stash.
+
+    Parameters
+    ----------
+    **attrs
+        Other attributes, e.g. ``getoption``.
+
+    Returns
+    -------
+    config : `types.SimpleNamespace`
+        Object with a ``stash`` and the given attributes.
+    """
+    return types.SimpleNamespace(stash=pytest.Stash(), **attrs)
+
+
+def test_configure_not_live(monkeypatch):
+    """Without the live tests, no session is set up.
+
+    Parameters
+    ----------
+    monkeypatch : `pytest.MonkeyPatch`
+        Pytest fixture.
+    """
+    monkeypatch.delenv(LIVE_ENV_VAR, raising=False)
+    config = _fake_config()
+    conftest.pytest_configure(config)
+    assert LIVE_SESSION_KEY not in config.stash
+
+
+def test_configure_controller(monkeypatch):
+    """The controller (or a run without xdist) picks a new session name.
+
+    Parameters
+    ----------
+    monkeypatch : `pytest.MonkeyPatch`
+        Pytest fixture.
+    """
+    monkeypatch.setenv(LIVE_ENV_VAR, "1")
+    monkeypatch.setenv(LIVE_TMPDIR_ENV_VAR, str(_NOT_TMP))
+    monkeypatch.delenv(LIVE_KEEP_ENV_VAR, raising=False)
+    config = _fake_config()
+    conftest.pytest_configure(config)
+    assert _SESSION_NAME_RE.fullmatch(config.stash[LIVE_SESSION_KEY])
+
+
+def test_configure_worker_and_node(monkeypatch):
+    """An xdist worker uses the session name its controller passed it.
+
+    Parameters
+    ----------
+    monkeypatch : `pytest.MonkeyPatch`
+        Pytest fixture.
+    """
+    monkeypatch.setenv(LIVE_ENV_VAR, "1")
+    controller = _fake_config()
+    controller.stash[LIVE_SESSION_KEY] = "session_20261201T120000_abcdef"
+    node = types.SimpleNamespace(config=controller, workerinput={})
+    conftest.pytest_configure_node(node)
+
+    worker = _fake_config(workerinput=node.workerinput)
+    conftest.pytest_configure(worker)
+    assert worker.stash[LIVE_SESSION_KEY] == "session_20261201T120000_abcdef"
+
+
+def test_configure_node_not_live():
+    """Without a live session, nothing is passed to the workers."""
+    node = types.SimpleNamespace(config=_fake_config(), workerinput={})
+    conftest.pytest_configure_node(node)
+    assert node.workerinput == {}
+
+
+@pytest.mark.parametrize(
+    ("env_var", "value"), [(LIVE_TMPDIR_ENV_VAR, "/tmp/live_runs"), (LIVE_KEEP_ENV_VAR, "-1")]
+)
+def test_configure_bad_settings(monkeypatch, env_var, value):
+    """Bad settings stop the session with a usage error, not a traceback.
+
+    Parameters
+    ----------
+    monkeypatch : `pytest.MonkeyPatch`
+        Pytest fixture.
+    env_var : `str`
+        The setting.
+    value : `str`
+        Its bad value.
+    """
+    monkeypatch.setenv(LIVE_ENV_VAR, "1")
+    monkeypatch.setenv(LIVE_TMPDIR_ENV_VAR, str(_NOT_TMP))  # the package may be under /tmp
+    monkeypatch.setenv(env_var, value)
+    with pytest.raises(pytest.UsageError, match=env_var):
+        conftest.pytest_configure(_fake_config())

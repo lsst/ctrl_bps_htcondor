@@ -43,9 +43,13 @@ of from what HTCondor or the plugin says happened.
 from __future__ import annotations
 
 __all__ = [
+    "DEFAULT_KEEP_SESSIONS",
+    "DEFAULT_LIVE_DIR",
     "LIVE_ENV_VAR",
+    "LIVE_KEEP_ENV_VAR",
     "LIVE_PROJECT",
     "LIVE_RUN_PREFIX",
+    "LIVE_SESSION_KEY",
     "LIVE_TMPDIR_ENV_VAR",
     "NO_PYTHON_EXIT_CODE",
     "PICK_PYTHON",
@@ -55,13 +59,17 @@ __all__ = [
     "describe_versions",
     "execute_node_systems",
     "fill_job_script",
+    "live_base_dir",
+    "live_keep_sessions",
     "live_tests_enabled",
     "make_job",
     "make_live_config",
     "make_run_name",
+    "make_session_name",
     "make_workflow",
     "ping_schedd",
     "probe_memory_enforcement",
+    "prune_live_sessions",
     "read_events",
     "restart_and_wait",
     "schedd_version",
@@ -74,17 +82,21 @@ import getpass
 import importlib.metadata
 import logging
 import os
+import re
 import shlex
+import shutil
 import stat
 import sys
 import time
 import uuid
 from collections.abc import Mapping
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import classad2
 import htcondor2
+import pytest
 from htcondor2 import Collector, DaemonTypes, JobEventLog, JobEventType, Schedd, Submit
 
 from lsst.ctrl.bps import (
@@ -107,9 +119,35 @@ LIVE_ENV_VAR = "CTRL_BPS_HTCONDOR_LIVE_TESTS"
 """Set to a non-empty value to run the live tests."""
 
 LIVE_TMPDIR_ENV_VAR = "CTRL_BPS_HTCONDOR_LIVE_TMPDIR"
-"""Optional base directory for submit dirs; must be visible to execute nodes.
-Defaults to ``tests/.live_runs``; must not be under /tmp (DAGMan refuses it).
+"""Optional base directory for the runs (instead of `DEFAULT_LIVE_DIR`);
+must be visible to the execute nodes and not under /tmp (DAGMan refuses it).
 """
+
+# Not inside tests/.tests (scons's output directory) on purpose: after every
+# scons test run, sconsUtils searches all of tests/.tests for *.failed files.
+# Kept live runs would make that search slower on shared file systems, even
+# for scons runs without the live tests, and a run file named *.failed would
+# make scons report a failure. ``scons --clean`` removes this directory
+# (tests/SConscript).
+DEFAULT_LIVE_DIR = Path(__file__).parent / ".live_runs"
+"""Default base directory for the runs."""
+
+LIVE_KEEP_ENV_VAR = "CTRL_BPS_HTCONDOR_LIVE_KEEP_SESSIONS"
+"""Number of pytest sessions whose runs are kept (0 keeps all)."""
+
+DEFAULT_KEEP_SESSIONS = 3
+"""Sessions kept by default, as pytest does for ``tmp_path``.
+
+Unlike the usual LSST test directories, which are always removed, runs are
+kept, passed or failed: a live test's failure usually depends on the state of
+the pool and may not happen again on a rerun, and a passed run is useful to
+compare with a failed one.
+"""
+
+LIVE_SESSION_KEY = pytest.StashKey[str]()
+"""Key in the pytest config's stash for this session's directory name."""
+
+_SESSION_NAME_RE = re.compile(r"session_\d{8}T\d{6}_[0-9a-f]{6}")
 
 LIVE_PROJECT = "ctrl_bps_htcondor_live"
 """``bps_project`` of every job the live tests submit, to find or remove them
@@ -383,6 +421,98 @@ def make_job(
         arguments=f"{events_dir} {name} {sleep} {exit_code} {fail_attempts} {fail_code} {alloc_mb}",
         **kwargs,
     )
+
+
+def live_base_dir() -> Path:
+    """Return the directory holding the live tests' session directories.
+
+    Returns
+    -------
+    base : `pathlib.Path`
+        `LIVE_TMPDIR_ENV_VAR` if set, else `DEFAULT_LIVE_DIR`.
+
+    Raises
+    ------
+    ValueError
+        If the directory is under /tmp, where DAGMan refuses to run a DAG
+        (its node log would be there).
+    """
+    base = Path(os.environ.get(LIVE_TMPDIR_ENV_VAR) or DEFAULT_LIVE_DIR).resolve()
+    tmp = Path("/tmp").resolve()
+    if base == tmp or tmp in base.parents:
+        raise ValueError(
+            f"The live HTCondor tests can't run under /tmp ({base}): DAGMan refuses to run a DAG "
+            f"whose node log is there. Set {LIVE_TMPDIR_ENV_VAR} to another directory."
+        )
+    return base
+
+
+def live_keep_sessions() -> int:
+    """Return how many sessions' runs to keep (`LIVE_KEEP_ENV_VAR`).
+
+    Returns
+    -------
+    keep : `int`
+        Number of sessions to keep, 0 for all.
+
+    Raises
+    ------
+    ValueError
+        If `LIVE_KEEP_ENV_VAR` isn't a non-negative integer.
+    """
+    value = os.environ.get(LIVE_KEEP_ENV_VAR, "").strip()
+    if not value:
+        return DEFAULT_KEEP_SESSIONS
+    try:
+        keep = int(value)
+    except ValueError:
+        keep = -1
+    if keep < 0:
+        raise ValueError(f"{LIVE_KEEP_ENV_VAR} must be a non-negative integer, not {value!r}")
+    return keep
+
+
+def make_session_name() -> str:
+    """Make a new session directory name; names sort by start time.
+
+    Returns
+    -------
+    name : `str`
+        ``session_<YYYYmmddTHHMMSS>_<random hex>``.
+    """
+    return f"session_{datetime.now():%Y%m%dT%H%M%S}_{uuid.uuid4().hex[:6]}"
+
+
+def prune_live_sessions(base: Path, keep: int, current: str) -> list[Path]:
+    """Remove all but the newest session directories.
+
+    Only directories named like `make_session_name` names are considered, so
+    other files under ``base`` (e.g., a shared directory) are never removed.
+
+    Parameters
+    ----------
+    base : `pathlib.Path`
+        Directory holding the session directories.
+    keep : `int`
+        Number of sessions to keep, counting ``current``; 0 keeps all.
+    current : `str`
+        Name of this session's directory, which is always kept.
+
+    Returns
+    -------
+    removed : `list` [`pathlib.Path`]
+        Session directories removed.
+    """
+    if keep == 0 or not base.is_dir():
+        return []
+    sessions = sorted(
+        path for path in base.iterdir() if path.is_dir() and _SESSION_NAME_RE.fullmatch(path.name)
+    )
+    older = [path for path in sessions if path.name != current]
+    removed = older[: max(len(older) - (keep - 1), 0)]
+    for path in removed:
+        shutil.rmtree(path, ignore_errors=True)
+    return removed
 
 
 def make_run_name(name: str) -> str:

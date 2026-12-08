@@ -54,7 +54,10 @@ HTCondor doesn't hold jobs that use too much memory.
   any ``_CONDOR_*`` environment variables (``scons`` forwards these when the
   live tests are on). Settings that throttle DAGMan or the pool (e.g.,
   ``_CONDOR_DAGMAN_MAX_JOBS_SUBMITTED``) can make the live tests slow or time
-  out. If no schedd answers, the live tests are skipped with the reason.
+  out. If no schedd answers, the live tests are skipped, and the end of the
+  test output says why (with ``scons``, in
+  ``tests/.tests/pytest-ctrl_bps_htcondor.xml.out``; every test's skip reason
+  is also in ``tests/.tests/pytest-ctrl_bps_htcondor.xml``).
 * A directory for the runs on a file system shared by the submitting machine
   and every execute node. The tests run with ``bpsUseShared: True``, and
   their jobs write what they did directly into the run directory, including
@@ -64,7 +67,7 @@ HTCondor doesn't hold jobs that use too much memory.
   when the pool runs on the same machine or the package is on a shared file
   system. Otherwise set ``CTRL_BPS_HTCONDOR_LIVE_TMPDIR`` to a shared
   directory. It must not be under ``/tmp``: DAGMan refuses to run a DAG
-  whose node log is there.
+  whose node log is there, so the live tests stop at once if it is.
 * For some of the tests, a pool that enforces memory limits (see below).
 
 .. _htc-plugin-testing-memory:
@@ -204,16 +207,30 @@ negotiator, schedd and collector do much more work.
 Looking at a run
 ^^^^^^^^^^^^^^^^
 
-Each test's run is kept after the tests, in
-``tests/.live_runs/<test name>_<id>/`` (or under
-``CTRL_BPS_HTCONDOR_LIVE_TMPDIR``):
+Each test session (one ``scons`` or ``pytest`` run) puts its runs in a new
+directory, ``tests/.live_runs/session_<date>T<time>_<id>/`` (or under
+``CTRL_BPS_HTCONDOR_LIVE_TMPDIR``), and prints that path at the end (with
+``scons``, in ``tests/.tests/pytest-ctrl_bps_htcondor.xml.out``).
+Each test's run is in ``<test name>_<id>/`` there:
 
 * ``submit/``: the submit directory, as for any ``bps submit``. The
   ``*.dag.dagman.out`` file is the first place to look when a DAG misbehaves.
 * ``events/``: what each job recorded about each of its attempts.
 * ``live_job.sh``: the script every job runs.
 
-Delete the directory when you no longer need it.
+The runs of the last 3 sessions are kept, whether their tests passed or
+failed, like pytest's ``tmp_path`` directories. The usual LSST test
+directories are removed after every test instead, but a live test's failure
+usually depends on the state of the pool and may not happen again when you
+rerun it, and a passed run is useful to compare with a failed one. Older
+sessions are removed when a new one finishes.
+
+* To keep more, set ``CTRL_BPS_HTCONDOR_LIVE_KEEP_SESSIONS`` to the number of
+  sessions to keep, or to ``0`` to keep all of them. Do this, or copy the
+  failed run elsewhere, before rerunning a failed test a few times: each
+  rerun is a new session.
+* ``scons --clean`` removes ``tests/.live_runs/``, but never a
+  ``CTRL_BPS_HTCONDOR_LIVE_TMPDIR`` directory.
 
 Stopping the tests
 ^^^^^^^^^^^^^^^^^^
