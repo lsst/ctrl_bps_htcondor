@@ -36,16 +36,17 @@ Contributing
 ``lsst.ctrl.bps.htcondor`` is developed at https://github.com/lsst/ctrl_bps_htcondor.
 You can find Jira issues for this module under the `ctrl_bps_htcondor <https://jira.lsstcorp.org/issues/?jql=project%20%3D%20DM%20AND%20component%20%3D%20ctrl_bps_htcondor>`_ component.
 
-.. If there are topics related to developing this module (rather than using it), link to this from a toctree placed here.
+.. toctree::
+   :maxdepth: 1
 
-.. .. toctree::
-..    :maxdepth: 1
+   testing.rst
 
-.. _lsst.ctrl.bps.htcondor-pyapi:
+.. _lsst.ctrl.bps.htcondor-pyapi-index:
 
 Python API reference
 ====================
 
-.. automodapi:: lsst.ctrl.bps.htcondor
-   :no-main-docstr:
-   :no-inheritance-diagram:
+.. toctree::
+   :maxdepth: 1
+
+   python-api.rst
