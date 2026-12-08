@@ -445,3 +445,40 @@ def test_configure_bad_settings(monkeypatch, env_var, value):
     monkeypatch.setenv(env_var, value)
     with pytest.raises(pytest.UsageError, match=env_var):
         conftest.pytest_configure(_fake_config())
+
+
+@pytest.mark.parametrize(("live", "dist"), [("", "load"), ("1", "loadfile"), ("1", "no")])
+def test_make_scheduler_default(monkeypatch, live, dist):
+    """The default xdist scheduler is kept unless live tests use ``load``.
+
+    Parameters
+    ----------
+    monkeypatch : `pytest.MonkeyPatch`
+        Pytest fixture.
+    live : `str`
+        Value of the live-tests env var.
+    dist : `str`
+        The ``--dist`` option.
+    """
+    monkeypatch.setenv(LIVE_ENV_VAR, live)
+    config = _fake_config(getoption={"dist": dist}.__getitem__)
+    assert conftest.pytest_xdist_make_scheduler(config, None) is None
+
+
+def test_make_scheduler_work_stealing(monkeypatch):
+    """Live tests under ``--dist load`` get the work-stealing scheduler.
+
+    Parameters
+    ----------
+    monkeypatch : `pytest.MonkeyPatch`
+        Pytest fixture.
+    """
+    scheduler = pytest.importorskip("xdist.scheduler")
+
+    def fake_work_stealing(config, log):
+        return ("stealing", config, log)
+
+    monkeypatch.setattr(scheduler, "WorkStealingScheduling", fake_work_stealing)
+    monkeypatch.setenv(LIVE_ENV_VAR, "1")
+    config = _fake_config(getoption={"dist": "load"}.__getitem__)
+    assert conftest.pytest_xdist_make_scheduler(config, "log") == ("stealing", config, "log")

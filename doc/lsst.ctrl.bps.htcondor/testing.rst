@@ -127,15 +127,17 @@ usual; the live tests then run together with the unit tests:
 
    CTRL_BPS_HTCONDOR_LIVE_TESTS=1 scons -j 4
 
-On a pool with the settings below this took about 4 minutes. The tests
-spend almost all their time waiting for HTCondor, so each pytest worker uses
-hardly any CPU (and about 200 MB of memory), but scons hands all the tests to
-its workers in large blocks, so the live tests end up running mostly one
-after another. On a pool with few free slots the tests' jobs mostly queue
+On a pool with the settings below this takes less than two minutes. The
+tests spend almost all their time waiting for HTCondor, so each pytest worker
+uses hardly any CPU (and about 200 MB of memory).  pytest-xdist would
+normally hand the tests to its workers in large blocks, so the live tests
+would run mostly one after another; when the live tests are on,
+``tests/conftest.py`` makes idle workers take waiting tests instead (xdist's
+work stealing). On a pool with few free slots the tests' jobs mostly queue
 behind each other, which does no harm but gives less speedup.
 
 To run only the live tests, for example to rerun one that failed, use pytest
-directly; this took about one and a half minutes:
+directly:
 
 .. code-block:: bash
 

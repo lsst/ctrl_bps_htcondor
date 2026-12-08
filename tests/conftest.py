@@ -32,7 +32,9 @@ session that runs live tests puts its runs in a new session directory under
 `~.htc_live_utils.live_base_dir`; at the end of the session, only the newest
 sessions are kept (see `~.htc_live_utils.prune_live_sessions`). With
 pytest-xdist the controller picks the name and passes it to its workers, and
-only the controller prunes, after all workers are done.
+only the controller prunes, after all workers are done. Under xdist's
+default ``load`` scheduling (as scons uses), the live tests use work stealing
+instead, so they run in parallel.
 """
 
 __all__: list[str] = []
@@ -88,6 +90,39 @@ def pytest_configure_node(node) -> None:
     """
     if LIVE_SESSION_KEY in node.config.stash:
         node.workerinput[_WORKER_INPUT_KEY] = node.config.stash[LIVE_SESSION_KEY]
+
+
+# optionalhook: the hook comes from pytest-xdist; without xdist installed,
+# pytest would otherwise reject it as unknown.
+@pytest.hookimpl(optionalhook=True)
+def pytest_xdist_make_scheduler(config: pytest.Config, log):
+    """Use work stealing instead of ``load`` when the live tests run.
+
+    ``load`` hands out the remaining tests in chunks in collection order, so
+    when all tests run (e.g., under scons, which passes ``-d``) one worker
+    gets most of the slow live tests in ``test_live_htcondor.py`` and they
+    run one after another. Work stealing lets idle workers take them. Other
+    ``--dist`` modes and runs without the live tests are left alone.
+
+    Parameters
+    ----------
+    config : `pytest.Config`
+        The pytest config.
+    log : `execnet.Producer`
+        Logger for the scheduler.
+
+    Returns
+    -------
+    scheduler : `xdist.scheduler.WorkStealingScheduling` or `None`
+        The scheduler to use, or `None` to let xdist choose.
+    """
+    if live_tests_enabled() and config.getoption("dist") == "load":
+        # Only xdist calls this hook, so it's installed; importing here keeps
+        # plain pytest runs working without it.
+        from xdist.scheduler import WorkStealingScheduling
+
+        return WorkStealingScheduling(config, log)
+    return None
 
 
 # pytest-cov stops measuring before pytest calls pytest_sessionfinish and
