@@ -220,8 +220,10 @@ Stopping the tests
 
 A test that waits too long for its DAG removes the DAG and fails. Ctrl-C also
 removes the DAGs of the tests that are running. If the test run is killed
-outright, its DAGs keep running; all jobs from the live tests have
-``bps_project == "ctrl_bps_htcondor_live"``, so you can remove them with:
+outright, its DAGs keep running. The live tests' run names, which
+``condor_q`` shows as batch names, start with ``bpslive_``. Their DAGs (and
+the memory probe job) have ``bps_project == "ctrl_bps_htcondor_live"``, so
+you can remove them, and with them all their jobs, with:
 
 .. code-block:: bash
 

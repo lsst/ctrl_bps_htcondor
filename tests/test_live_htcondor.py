@@ -73,6 +73,7 @@ from .htc_live_utils import (
     live_tests_enabled,
     make_job,
     make_live_config,
+    make_run_name,
     make_workflow,
     ping_schedd,
     probe_memory_enforcement,
@@ -136,10 +137,6 @@ def live_dirs(request):
     return workdir, events_dir, write_job_script(workdir)
 
 
-def _run_name(prefix: str) -> str:
-    return f"{prefix}_{uuid.uuid4().hex[:8]}"
-
-
 def _assert_ran_once_and_succeeded(events, names):
     """Check that exactly the named jobs ran, once each, and exited 0.
 
@@ -199,7 +196,7 @@ def test_chain_with_final_succeeds(live_service, live_dirs):
         Work dir, events dir and job script (fixture).
     """
     workdir, events_dir, script = live_dirs
-    gwf = make_workflow(_run_name("chain"))
+    gwf = make_workflow(make_run_name("chain"))
     prev = None
     for label in ("label1", "label2", "label3"):
         job = make_job(f"{label}_job", label, script, events_dir, sleep=1)
@@ -239,7 +236,7 @@ def test_group_dependency_order(live_service, live_dirs, blocking):
         Whether the groups are blocking.
     """
     workdir, events_dir, script = live_dirs
-    gwf = make_workflow(_run_name(f"groups_{'b' if blocking else 'nb'}"))
+    gwf = make_workflow(make_run_name(f"groups_{'b' if blocking else 'nb'}"))
     visits = (1, 2)
     # Two independent jobs per visit, so a parallel start would be visible.
     visit_jobs = [[f"v{visit}_job{i}" for i in (1, 2)] for visit in visits]
@@ -284,7 +281,7 @@ def test_failure_blocks_children_and_runs_final(live_service, live_dirs):
         Work dir, events dir and job script (fixture).
     """
     workdir, events_dir, script = live_dirs
-    gwf = make_workflow(_run_name("fail"))
+    gwf = make_workflow(make_run_name("fail"))
     gwf.add_job(make_job("good", "label1", script, events_dir))
     gwf.add_job(make_job("bad", "label2", script, events_dir, exit_code=3), ["good"], None)
     gwf.add_job(make_job("child_of_bad", "label3", script, events_dir), ["bad"], None)
@@ -311,7 +308,7 @@ def test_retries_until_success(live_service, live_dirs):
         Work dir, events dir and job script (fixture).
     """
     workdir, events_dir, script = live_dirs
-    gwf = make_workflow(_run_name("retry"))
+    gwf = make_workflow(make_run_name("retry"))
     gwf.add_job(make_job("flaky", "label1", script, events_dir, fail_attempts=2, number_of_retries=3))
 
     run = submit_and_wait(live_service, make_live_config(), gwf, workdir, events_dir)
@@ -340,7 +337,7 @@ def test_restart_after_failure(live_service, live_dirs, in_group):
         Whether the failing job is inside a group.
     """
     workdir, events_dir, script = live_dirs
-    gwf = make_workflow(_run_name(f"restart_{'group' if in_group else 'plain'}"))
+    gwf = make_workflow(make_run_name(f"restart_{'group' if in_group else 'plain'}"))
     gwf.add_job(make_job("before", "label1", script, events_dir))
     flaky = make_job("flaky", "label2", script, events_dir, fail_attempts=1)
     if in_group:
@@ -395,7 +392,7 @@ def test_group_failure(live_service, live_dirs, blocking):
         Whether the groups are blocking.
     """
     workdir, events_dir, script = live_dirs
-    gwf = make_workflow(_run_name(f"group_fail_{'b' if blocking else 'nb'}"))
+    gwf = make_workflow(make_run_name(f"group_fail_{'b' if blocking else 'nb'}"))
     group_a = GenericWorkflowGroup("group_order1_A", "order1", blocking=blocking)
     group_a.add_job(make_job("a_ok", "label1", script, events_dir))
     group_a.add_job(make_job("a_bad", "label1", script, events_dir, exit_code=3))
@@ -546,7 +543,7 @@ def test_memory_scaling(request, live_service, live_dirs, how, hits_limit):
     memory_limit = limits[1] if hits_limit else limits[0]
 
     workdir, events_dir, script = live_dirs
-    gwf = make_workflow(_run_name(f"memory_{how}"))
+    gwf = make_workflow(make_run_name(f"memory_{how}"))
     gwf.add_job(
         make_job(
             "hungry",
@@ -603,7 +600,7 @@ def test_retry_unless_exit(live_service, live_dirs, retry_unless_exit, exit_code
     """
     number_of_retries = 2
     workdir, events_dir, script = live_dirs
-    gwf = make_workflow(_run_name("retry_unless"))
+    gwf = make_workflow(make_run_name("retry_unless"))
     gwf.add_job(
         make_job(
             "job",

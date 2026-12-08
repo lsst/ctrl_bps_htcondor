@@ -44,6 +44,8 @@ from __future__ import annotations
 
 __all__ = [
     "LIVE_ENV_VAR",
+    "LIVE_PROJECT",
+    "LIVE_RUN_PREFIX",
     "LIVE_TMPDIR_ENV_VAR",
     "NO_PYTHON_EXIT_CODE",
     "PICK_PYTHON",
@@ -56,6 +58,7 @@ __all__ = [
     "live_tests_enabled",
     "make_job",
     "make_live_config",
+    "make_run_name",
     "make_workflow",
     "ping_schedd",
     "probe_memory_enforcement",
@@ -75,6 +78,7 @@ import shlex
 import stat
 import sys
 import time
+import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -105,6 +109,17 @@ LIVE_ENV_VAR = "CTRL_BPS_HTCONDOR_LIVE_TESTS"
 LIVE_TMPDIR_ENV_VAR = "CTRL_BPS_HTCONDOR_LIVE_TMPDIR"
 """Optional base directory for submit dirs; must be visible to execute nodes.
 Defaults to ``tests/.live_runs``; must not be under /tmp (DAGMan refuses it).
+"""
+
+LIVE_PROJECT = "ctrl_bps_htcondor_live"
+"""``bps_project`` of every job the live tests submit, to find or remove them
+(``condor_rm -constraint 'bps_project == "ctrl_bps_htcondor_live"'``).
+"""
+
+LIVE_RUN_PREFIX = "bpslive_"
+"""Start of every live-test run name, which condor_q shows as the batch name.
+condor_q cuts batch names from the end to fit the terminal (about 21
+characters at 80 columns), so keep it short.
 """
 
 NO_PYTHON_EXIT_CODE = 127
@@ -370,6 +385,22 @@ def make_job(
     )
 
 
+def make_run_name(name: str) -> str:
+    """Make a unique run name for a live test.
+
+    Parameters
+    ----------
+    name : `str`
+        Short name of what the run tests.
+
+    Returns
+    -------
+    run_name : `str`
+        ``LIVE_RUN_PREFIX``, ``name`` and a random suffix.
+    """
+    return f"{LIVE_RUN_PREFIX}{name}_{uuid.uuid4().hex[:8]}"
+
+
 def make_workflow(name: str) -> GenericWorkflow:
     """Make an empty GenericWorkflow with the run attributes bps sets.
 
@@ -387,7 +418,7 @@ def make_workflow(name: str) -> GenericWorkflow:
     gwf.run_attrs.update(
         {
             "bps_isjob": "True",
-            "bps_project": "ctrl_bps_htcondor_live",
+            "bps_project": LIVE_PROJECT,
             "bps_campaign": "live_tests",
             "bps_run": name,
             "bps_operator": getpass.getuser(),
@@ -859,6 +890,8 @@ def probe_memory_enforcement(
             "output": "probe.$(Cluster).out",
             "error": "probe.$(Cluster).err",
             "log": "probe.$(Cluster).log",
+            "batch_name": make_run_name("memory_probe"),
+            "+bps_project": f'"{LIVE_PROJECT}"',
         }
     )
     schedd = Schedd(Collector().locate(DaemonTypes.Schedd))
