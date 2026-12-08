@@ -37,7 +37,9 @@ Every job writes ``<events_dir>/<job name>.events`` with one line per event::
     end <attempt> <epoch seconds> <exit code>
 
 so tests can check ordering and retry counts from what actually ran instead
-of from what HTCondor or the plugin says happened.
+of from what HTCondor or the plugin says happened. Each attempt also writes
+``attempt <n>`` to its stdout, and the job's environment variables whose
+names start with `JOB_ENV_PREFIX` to ``<events_dir>/<job name>.env``.
 """
 
 from __future__ import annotations
@@ -45,6 +47,7 @@ from __future__ import annotations
 __all__ = [
     "DEFAULT_KEEP_SESSIONS",
     "DEFAULT_LIVE_DIR",
+    "JOB_ENV_PREFIX",
     "LIVE_ENV_VAR",
     "LIVE_KEEP_ENV_VAR",
     "LIVE_PROJECT",
@@ -56,6 +59,8 @@ __all__ = [
     "JobEvents",
     "LiveRun",
     "MemoryProbe",
+    "SubmittedRun",
+    "cancel_on_error",
     "describe_versions",
     "execute_node_systems",
     "fill_job_script",
@@ -71,12 +76,17 @@ __all__ = [
     "probe_memory_enforcement",
     "prune_live_sessions",
     "read_events",
+    "read_job_env",
     "restart_and_wait",
     "schedd_version",
     "submit_and_wait",
+    "submit_workflow",
+    "wait_for_run",
+    "wait_for_start",
     "write_job_script",
 ]
 
+import contextlib
 import dataclasses
 import getpass
 import importlib.metadata
@@ -89,7 +99,7 @@ import stat
 import sys
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -160,6 +170,9 @@ condor_q cuts batch names from the end to fit the terminal (about 21
 characters at 80 columns), so keep it short.
 """
 
+JOB_ENV_PREFIX = "BPSLIVE_"
+"""Start of the names of environment variables the job script records."""
+
 NO_PYTHON_EXIT_CODE = 127
 """Exit code of a job that needs python and finds none.
 
@@ -219,6 +232,8 @@ now() {
 counter="${events_dir}/${name}.attempts"
 attempt=$(( $(cat "$counter" 2>/dev/null || echo 0) + 1 ))
 echo "$attempt" > "$counter"
+echo "attempt $attempt"
+env | grep '^@ENV_PREFIX@' | sort > "${events_dir}/${name}.env"
 
 # Memory of the slot the job got (shows request_memory scaling).
 memory=-
@@ -343,6 +358,7 @@ def fill_job_script(template: str, *, submit_python: str = "") -> str:
         "@PICK_PYTHON@": PICK_PYTHON.rstrip("\n"),
         "@SUBMIT_PYTHON@": shlex.quote(submit_python or sys.executable),
         "@NO_PYTHON_EXIT_CODE@": str(NO_PYTHON_EXIT_CODE),
+        "@ENV_PREFIX@": JOB_ENV_PREFIX,
     }
     for placeholder, value in values.items():  # PICK_PYTHON first: it has placeholders too
         template = template.replace(placeholder, value)
@@ -573,6 +589,9 @@ def make_live_config(**overrides) -> BpsConfig:
         Config for a live run.
     """
     values = {
+        # As in ctrl_bps's defaults, job files go in jobs/<label>/...; the
+        # report works out job labels from that directory.
+        "subDirTemplate": "{label}",
         "bpsUseShared": True,
         "overwriteJobFiles": False,
         "profile": {},
@@ -631,6 +650,27 @@ def read_events(events_dir: Path) -> dict[str, JobEvents]:
                 job.ends.append(float(stamp))
                 job.exit_codes.append(int(extra[0]))
     return events
+
+
+def read_job_env(events_dir: Path, job_name: str) -> dict[str, str] | None:
+    """Return the `JOB_ENV_PREFIX` variables a job's last attempt saw.
+
+    Parameters
+    ----------
+    events_dir : `pathlib.Path`
+        Directory the jobs wrote their events into.
+    job_name : `str`
+        Name of the job.
+
+    Returns
+    -------
+    env : `dict` [`str`, `str`] or `None`
+        The variables, or `None` if the job never started.
+    """
+    path = events_dir / f"{job_name}.env"
+    if not path.exists():
+        return None
+    return dict(line.split("=", 1) for line in path.read_text().splitlines() if "=" in line)
 
 
 def read_holds(submit_path: Path, job_name: str) -> list[tuple[int, int]]:
@@ -799,6 +839,161 @@ def _wait_and_report(
     return LiveRun(name, submit_path, run_id, events_dir, elapsed, reports[0])
 
 
+@dataclasses.dataclass
+class SubmittedRun:
+    """A submitted workflow that may still be running."""
+
+    name: str
+    submit_path: Path
+    run_id: str
+    events_dir: Path
+    start: float
+    """`time.monotonic` at submission."""
+
+
+def submit_workflow(
+    service: HTCondorService,
+    config: BpsConfig,
+    generic_workflow: GenericWorkflow,
+    workdir: Path,
+    events_dir: Path,
+) -> SubmittedRun:
+    """Prepare and submit a workflow without waiting for it.
+
+    Parameters
+    ----------
+    service : `lsst.ctrl.bps.htcondor.HTCondorService`
+        Service used to prepare and submit.
+    config : `lsst.ctrl.bps.BpsConfig`
+        Config for the run.
+    generic_workflow : `lsst.ctrl.bps.GenericWorkflow`
+        Workflow to run.
+    workdir : `pathlib.Path`
+        Directory in which the submit dir is made.
+    events_dir : `pathlib.Path`
+        Directory the jobs write their events into.
+
+    Returns
+    -------
+    submitted : `SubmittedRun`
+        Where and as what the workflow was submitted.
+    """
+    submit_path = workdir / "submit" / generic_workflow.name
+    submit_path.mkdir(parents=True)
+    config[".bps_defined.submitPath"] = str(submit_path)
+
+    htc_workflow = service.prepare(config, generic_workflow, str(submit_path))
+    start = time.monotonic()
+    service.submit(htc_workflow)
+    run_id = htc_workflow.run_id
+    _LOG.info("Submitted %s as %s from %s", generic_workflow.name, run_id, submit_path)
+    return SubmittedRun(generic_workflow.name, submit_path, run_id, events_dir, start)
+
+
+def wait_for_run(
+    service: HTCondorService, submitted: SubmittedRun, *, timeout: float = 600, poll: float = 2
+) -> LiveRun:
+    """Wait until a submitted DAG leaves the queue, then report on it.
+
+    Parameters
+    ----------
+    service : `lsst.ctrl.bps.htcondor.HTCondorService`
+        Service used to report (and to cancel on timeout).
+    submitted : `SubmittedRun`
+        The submitted workflow.
+    timeout : `float`, optional
+        Seconds since submission to wait before removing the DAG and raising.
+    poll : `float`, optional
+        Seconds between queue checks.
+
+    Returns
+    -------
+    run : `LiveRun`
+        Run information, including the bps report read from the submit dir.
+
+    Raises
+    ------
+    TimeoutError
+        If the DAG is still in the queue after ``timeout`` seconds; the DAG
+        is removed first.
+    """
+    return _wait_and_report(
+        service,
+        submitted.name,
+        submitted.submit_path,
+        submitted.run_id,
+        submitted.events_dir,
+        submitted.start,
+        timeout,
+        poll,
+    )
+
+
+@contextlib.contextmanager
+def cancel_on_error(service: HTCondorService, submitted: SubmittedRun) -> Iterator[None]:
+    """Remove a submitted run's DAG if the code in the block fails.
+
+    For the steps of a test between `submit_workflow` and `wait_for_run`
+    (which removes the DAG itself if it times out or is interrupted): without
+    it, a failed assert or query there would leave the DAG in the queue.
+
+    Parameters
+    ----------
+    service : `lsst.ctrl.bps.htcondor.HTCondorService`
+        Service the run was submitted with.
+    submitted : `SubmittedRun`
+        The run.
+
+    Yields
+    ------
+    None
+        Nothing; the block runs with the DAG removed if it raises.
+    """
+    try:
+        yield
+    except BaseException:
+        _cancel_after_error(service, submitted.run_id, submitted.name)
+        raise
+
+
+def wait_for_start(
+    service: HTCondorService, submitted: SubmittedRun, job_name: str, *, timeout: float = 180
+) -> None:
+    """Wait until a job of a submitted run has recorded its start.
+
+    Parameters
+    ----------
+    service : `lsst.ctrl.bps.htcondor.HTCondorService`
+        Service used to remove the DAG if the job doesn't start.
+    submitted : `SubmittedRun`
+        The submitted workflow.
+    job_name : `str`
+        Name of the job.
+    timeout : `float`, optional
+        Seconds to wait.
+
+    Raises
+    ------
+    TimeoutError
+        If the job hasn't started after ``timeout`` seconds; the DAG is
+        removed first.
+    """
+    events_file = submitted.events_dir / f"{job_name}.events"
+    deadline = time.monotonic() + timeout
+    try:
+        while not (events_file.exists() and events_file.read_text().startswith("start")):
+            if time.monotonic() > deadline:  # pragma: no cover
+                raise TimeoutError(
+                    f"{job_name} of {submitted.name} didn't start within {timeout}s; removed DAG "
+                    f"{submitted.run_id}"
+                )
+            time.sleep(1)
+    except BaseException:  # pragma: no cover
+        # Timed out, interrupted or failed: don't leave the DAG running.
+        _cancel_after_error(service, submitted.run_id, submitted.name)
+        raise
+
+
 def submit_and_wait(
     service: HTCondorService,
     config: BpsConfig,
@@ -839,18 +1034,8 @@ def submit_and_wait(
         If the DAG is still in the queue after ``timeout`` seconds; the DAG
         is removed with condor_rm first.
     """
-    submit_path = workdir / "submit" / generic_workflow.name
-    submit_path.mkdir(parents=True)
-    config[".bps_defined.submitPath"] = str(submit_path)
-
-    htc_workflow = service.prepare(config, generic_workflow, str(submit_path))
-    start = time.monotonic()
-    service.submit(htc_workflow)
-    run_id = htc_workflow.run_id
-    _LOG.info("Submitted %s as %s from %s", generic_workflow.name, run_id, submit_path)
-    return _wait_and_report(
-        service, generic_workflow.name, submit_path, run_id, events_dir, start, timeout, poll
-    )
+    submitted = submit_workflow(service, config, generic_workflow, workdir, events_dir)
+    return wait_for_run(service, submitted, timeout=timeout, poll=poll)
 
 
 def restart_and_wait(

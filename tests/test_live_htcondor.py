@@ -52,10 +52,18 @@ execute nodes can see if the pool isn't on this machine. It must not be under
 /tmp, which DAGMan refuses. See ``conftest.py``.
 """
 
+import getpass
+import json
+import os
 import re
+import subprocess
+import sys
+import textwrap
+import time
 import uuid
 from pathlib import Path
 
+import htcondor2
 import pytest
 
 from lsst.ctrl.bps import GenericWorkflowGroup, WmsStates
@@ -68,8 +76,10 @@ from lsst.ctrl.bps.htcondor.constants import (
 )
 
 from .htc_live_utils import (
+    JOB_ENV_PREFIX,
     LIVE_ENV_VAR,
     LIVE_SESSION_KEY,
+    cancel_on_error,
     describe_versions,
     execute_node_systems,
     live_base_dir,
@@ -80,8 +90,12 @@ from .htc_live_utils import (
     make_workflow,
     ping_schedd,
     probe_memory_enforcement,
+    read_job_env,
     restart_and_wait,
     submit_and_wait,
+    submit_workflow,
+    wait_for_run,
+    wait_for_start,
     write_job_script,
 )
 
@@ -285,6 +299,55 @@ def test_group_dependency_order(live_service, live_dirs, blocking):
     _assert_report_succeeded(run, all_jobs)
 
 
+def test_noop_ordering(live_service, live_dirs):
+    """Noop ordering (``implementation: noop``) runs one visit at a time.
+
+    ctrl_bps adds noop nodes between the jobs of consecutive ``visit``
+    values; the plugin turns them into DAGMan NOOP nodes, which run nothing.
+
+    Parameters
+    ----------
+    live_service : `lsst.ctrl.bps.htcondor.HTCondorService`
+        Service for the reachable pool (fixture).
+    live_dirs : `tuple` [`pathlib.Path`, `pathlib.Path`, `pathlib.Path`]
+        Work dir, events dir and job script (fixture).
+    """
+    workdir, events_dir, script = live_dirs
+    gwf = make_workflow(make_run_name("noop"))
+    visits = (1, 2, 3)
+    for visit in visits:
+        # Two independent jobs per visit, so a parallel start would be visible.
+        for i in (1, 2):
+            gwf.add_job(
+                make_job(f"v{visit}_job{i}", "label1", script, events_dir, sleep=2, tags={"visit": visit})
+            )
+    gwf.add_special_job_ordering(
+        {
+            "order1": {
+                "implementation": "noop",
+                "ordering_type": "sort",
+                "labels": "label1",
+                "dimensions": "visit",
+            }
+        }
+    )
+    gwf.add_final(make_job("finalJob", "finalJob", script, events_dir))
+
+    run = submit_and_wait(live_service, make_live_config(), gwf, workdir, events_dir)
+    events = run.events()
+
+    visit_jobs = [[f"v{visit}_job{i}" for i in (1, 2)] for visit in visits]
+    all_jobs = [*(name for names in visit_jobs for name in names), "finalJob"]
+    # From the jobs' own events (not HTCondor or bps): every job that should
+    # run ran, and in order.
+    _assert_ran_once_and_succeeded(events, all_jobs)
+    for before, after in zip(visit_jobs[:-1], visit_jobs[1:], strict=True):
+        _assert_ran_after(events, before, after)
+    _assert_ran_after(events, visit_jobs[-1], ["finalJob"])
+    # What the run's report says about it (no noop nodes).
+    _assert_report_succeeded(run, all_jobs)
+
+
 def test_failure_blocks_children_and_runs_final(live_service, live_dirs):
     """A failed job keeps its child from running; the final job still runs.
 
@@ -332,6 +395,500 @@ def test_retries_until_success(live_service, live_dirs):
     assert run.state == WmsStates.SUCCEEDED, run.describe()
     assert events["flaky"].attempts == 3
     assert events["flaky"].exit_codes == [1, 1, 0]
+
+
+def test_ping(live_service):
+    """`HTCondorService.ping` succeeds against the pool.
+
+    Parameters
+    ----------
+    live_service : `lsst.ctrl.bps.htcondor.HTCondorService`
+        Service for the reachable pool (fixture).
+    """
+    status, message = live_service.ping(None)
+    assert status == 0, message
+
+
+@pytest.mark.parametrize(
+    "collector_host",
+    [
+        pytest.param("nosuchhost.invalid", id="cannot_locate"),
+        pytest.param(
+            "127.0.0.1:1",
+            id="cannot_connect",
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=AssertionError,
+                reason="Plugin bug: ping looks for 'failed to connect', but the bindings say "
+                "'Unable to connect to daemon.' (24.0) or '... the remote daemon.' (25.0), "
+                "so the message is empty.",
+            ),
+        ),
+    ],
+)
+def test_ping_failure(live_service, collector_host):
+    """`HTCondorService.ping` fails and names the service it can't use.
+
+    ``nosuchhost.invalid`` can't be looked up; nothing listens on
+    ``127.0.0.1:1``.
+
+    The ``cannot_connect`` case is a strict xfail: ping doesn't recognize
+    the bindings' "can't connect" message, so its message is empty (plugin
+    bug).
+
+    Parameters
+    ----------
+    live_service : `lsst.ctrl.bps.htcondor.HTCondorService`
+        Service for the reachable pool (fixture; skips if there's none).
+    collector_host : `str`
+        ``COLLECTOR_HOST`` for the ping.
+    """
+    # Ping has to see a collector it can't use. HTCondor reads its config
+    # (here _CONDOR_COLLECTOR_HOST) once per process, and changing it in this
+    # process would also break the other tests this worker runs. So each run
+    # of test_ping_failure (one per collector_host) runs ping in a new Python
+    # process, using this script, which prints its (status, message) as JSON.
+    ping_script = textwrap.dedent(
+        """\
+        import json
+        from lsst.ctrl.bps import BpsConfig
+        from lsst.ctrl.bps.htcondor import HTCondorService
+        print(json.dumps(HTCondorService(BpsConfig({})).ping(None)))
+        """
+    )
+    env = {**os.environ, "_CONDOR_COLLECTOR_HOST": collector_host}
+    result = subprocess.run(
+        [sys.executable, "-c", ping_script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    status, message = json.loads(result.stdout.splitlines()[-1])
+
+    assert status == 1, (status, message)
+    # The schedd may or may not be found through the collector, depending on
+    # the pool's config, so either service may be the one named.
+    assert re.fullmatch(r"\w.* (Schedd|Collector) service\.", message), repr(message)
+
+
+def test_final_job_failure(live_service, live_dirs):
+    """A failing final job fails a run whose other jobs all succeeded.
+
+    The final job gets submit-file retries (``max_retries``) like any other
+    job, and the run fails only after its last attempt.
+    Memory retries of the final job: see `test_final_job_memory_scaling`.
+
+    Parameters
+    ----------
+    live_service : `lsst.ctrl.bps.htcondor.HTCondorService`
+        Service for the reachable pool (fixture).
+    live_dirs : `tuple` [`pathlib.Path`, `pathlib.Path`, `pathlib.Path`]
+        Work dir, events dir and job script (fixture).
+    """
+    workdir, events_dir, script = live_dirs
+    gwf = make_workflow(make_run_name("final_fail"))
+    gwf.add_job(make_job("good", "label1", script, events_dir))
+    gwf.add_final(make_job("finalJob", "finalJob", script, events_dir, exit_code=3, number_of_retries=1))
+
+    run = submit_and_wait(live_service, make_live_config(), gwf, workdir, events_dir)
+    events = run.events()
+
+    assert run.state == WmsStates.FAILED, run.describe()
+    assert events["good"].exit_codes == [0]
+    assert events["finalJob"].exit_codes == [3, 3]
+    states = {job.name: job.state for job in run.report.jobs or []}
+    assert states.get("good") == WmsStates.SUCCEEDED, run.describe()
+    assert states.get("finalJob") == WmsStates.FAILED, run.describe()
+
+
+@pytest.mark.parametrize(
+    "sub_dir_template",
+    [
+        pytest.param("{label}", id="label_first"),
+        pytest.param(
+            "other/{label}",
+            id="label_not_first",
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=AssertionError,
+                reason="Plugin bug: the report takes a job's label from the first directory "
+                "under jobs/ in the DAG file, so it is wrong unless subDirTemplate starts with "
+                "{label}.",
+            ),
+        ),
+    ],
+)
+def test_report_labels(live_service, live_dirs, sub_dir_template):
+    """The report gives each job its label from the workflow.
+
+    That holds even when ``subDirTemplate`` doesn't start with ``{label}``.
+    The ``label_not_first`` case is a strict xfail: the report takes the
+    label from the first directory under ``jobs/`` (plugin bug).
+
+    Parameters
+    ----------
+    live_service : `lsst.ctrl.bps.htcondor.HTCondorService`
+        Service for the reachable pool (fixture).
+    live_dirs : `tuple` [`pathlib.Path`, `pathlib.Path`, `pathlib.Path`]
+        Work dir, events dir and job script (fixture).
+    sub_dir_template : `str`
+        Value of ``subDirTemplate``.
+    """
+    workdir, events_dir, script = live_dirs
+    gwf = make_workflow(make_run_name("labels"))
+    gwf.add_job(make_job("first", "label1", script, events_dir))
+    gwf.add_job(make_job("second", "label2", script, events_dir), ["first"], None)
+    gwf.add_final(make_job("finalJob", "finalJob", script, events_dir))
+
+    config = make_live_config(subDirTemplate=sub_dir_template)
+    run = submit_and_wait(live_service, config, gwf, workdir, events_dir)
+
+    assert run.state == WmsStates.SUCCEEDED, run.describe()
+    labels = {job.name: job.label for job in run.report.jobs or []}
+    assert labels == {"first": "label1", "second": "label2", "finalJob": "finalJob"}, run.describe()
+
+
+def test_no_retries(live_service, live_dirs):
+    """With ``number_of_retries`` 0 a failing job runs once.
+
+    Parameters
+    ----------
+    live_service : `lsst.ctrl.bps.htcondor.HTCondorService`
+        Service for the reachable pool (fixture).
+    live_dirs : `tuple` [`pathlib.Path`, `pathlib.Path`, `pathlib.Path`]
+        Work dir, events dir and job script (fixture).
+    """
+    workdir, events_dir, script = live_dirs
+    gwf = make_workflow(make_run_name("no_retry"))
+    gwf.add_job(make_job("flaky", "label1", script, events_dir, fail_attempts=1, number_of_retries=0))
+
+    run = submit_and_wait(live_service, make_live_config(), gwf, workdir, events_dir)
+    events = run.events()
+
+    assert run.state == WmsStates.FAILED, run.describe()
+    assert events["flaky"].exit_codes == [1]
+
+
+# How the plugin passes a job's environment, depending on bpsMakeCommand: in
+# the submit file's ``environment`` (bpsUseHTCEnvironment, the default when
+# bpsMakeCommand is true) or as exports in the ``bash -c`` command it builds
+# from payloadCommand. (In a normal bps run with bpsMakeCommand true, ctrl_bps
+# also writes the exports into the job's own script; that isn't the plugin's.)
+_EXPORTS_CONFIG = {"bpsMakeCommand": False, "payloadCommand": "{gwjobExports} {gwjobCommand}"}
+
+
+@pytest.mark.parametrize(
+    ("config_values", "spaced"),
+    [
+        pytest.param({}, True, id="htc_environment"),
+        pytest.param(_EXPORTS_CONFIG, False, id="exports"),
+        pytest.param(
+            _EXPORTS_CONFIG,
+            True,
+            id="exports_spaced",
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=AssertionError,
+                reason="Plugin bug: the exports are single-quoted inside the single-quoted "
+                "bash -c argument, so a value with a space splits the command; the job's "
+                "executable never runs and the job still exits 0.",
+            ),
+        ),
+    ],
+)
+def test_job_environment(monkeypatch, live_service, live_dirs, config_values, spaced):
+    """A job's environment values reach the job, the final job's too.
+
+    Covers a plain value, optionally one with a space, and, in the submit
+    file, a ``<ENV:...>`` reference (which takes its value at submit time).
+
+    The ``exports_spaced`` case is a strict xfail: a value with a space
+    breaks the exports in the job's ``bash -c`` command (plugin bug).
+
+    Parameters
+    ----------
+    monkeypatch : `pytest.MonkeyPatch`
+        Sets the variable the ``<ENV:...>`` reference reads (pytest fixture).
+    live_service : `lsst.ctrl.bps.htcondor.HTCondorService`
+        Service for the reachable pool (fixture).
+    live_dirs : `tuple` [`pathlib.Path`, `pathlib.Path`, `pathlib.Path`]
+        Work dir, events dir and job script (fixture).
+    config_values : `dict` [`str`, `~typing.Any`]
+        Config values selecting how the environment is passed.
+    spaced : `bool`
+        Whether to include a value with a space.
+    """
+    workdir, events_dir, script = live_dirs
+    plain, spaced_name, ref = (f"{JOB_ENV_PREFIX}{n}" for n in ("PLAIN", "SPACED", "REF"))
+    monkeypatch.setenv(f"{JOB_ENV_PREFIX}SUBMIT_SIDE", "from_submit")
+    job_env = {plain: "one"}
+    if spaced:
+        job_env[spaced_name] = "two words"
+    expected = dict(job_env)
+    if not config_values:
+        job_env[ref] = f"<ENV:{JOB_ENV_PREFIX}SUBMIT_SIDE>"
+        expected[ref] = "from_submit"
+    gwf = make_workflow(make_run_name("env"))
+    gwf.add_job(make_job("job", "label1", script, events_dir, environment=job_env))
+    gwf.add_final(make_job("finalJob", "finalJob", script, events_dir, environment={plain: "final"}))
+
+    run = submit_and_wait(live_service, make_live_config(**config_values), gwf, workdir, events_dir)
+
+    assert run.state == WmsStates.SUCCEEDED, run.describe()
+    job_seen = read_job_env(events_dir, "job")
+    assert job_seen is not None, "the job's executable never ran"
+    assert {k: job_seen.get(k) for k in expected} == expected
+    final_seen = read_job_env(events_dir, "finalJob") or {}
+    assert final_seen.get(plain) == "final"
+
+
+@pytest.mark.parametrize("overwrite", [True, False], ids=["overwrite", "keep"])
+def test_overwrite_job_files(live_service, live_dirs, overwrite):
+    """``overwriteJobFiles`` decides whether retries overwrite job output.
+
+    Parameters
+    ----------
+    live_service : `lsst.ctrl.bps.htcondor.HTCondorService`
+        Service for the reachable pool (fixture).
+    live_dirs : `tuple` [`pathlib.Path`, `pathlib.Path`, `pathlib.Path`]
+        Work dir, events dir and job script (fixture).
+    overwrite : `bool`
+        Value of ``overwriteJobFiles``.
+    """
+    workdir, events_dir, script = live_dirs
+    gwf = make_workflow(make_run_name(f"overwrite_{overwrite}"))
+    gwf.add_job(make_job("flaky", "label1", script, events_dir, fail_attempts=2, number_of_retries=2))
+
+    config = make_live_config(overwriteJobFiles=overwrite)
+    run = submit_and_wait(live_service, config, gwf, workdir, events_dir)
+
+    assert run.state == WmsStates.SUCCEEDED, run.describe()
+    outputs = sorted(run.submit_path.rglob("flaky.*.out"))
+    contents = [path.read_text() for path in outputs]
+    if overwrite:
+        assert len(outputs) == 1, outputs
+        assert "attempt 3" in contents[0] and "attempt 1" not in contents[0], contents
+    else:
+        assert len(outputs) == 3, outputs
+        assert sorted(c.strip() for c in contents) == ["attempt 1", "attempt 2", "attempt 3"], contents
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=TypeError,
+    reason="Plugin bug: prepare_utils makes abort_dag_on and abort_exit separate values, "
+    "but the DAG writer (lssthtc) expects abort_dag_on to be a dict holding both.",
+)
+def test_abort_on_value(live_service, live_dirs):
+    """``abort_on_value`` stops the whole DAG when a job exits with it.
+
+    The aborting job's child never runs and a running sibling is removed;
+    the final job still runs.
+
+    A strict xfail: the submit fails because the plugin passes
+    ``abort_on_value`` to the DAG writer in the wrong form (plugin bug).
+
+    Parameters
+    ----------
+    live_service : `lsst.ctrl.bps.htcondor.HTCondorService`
+        Service for the reachable pool (fixture).
+    live_dirs : `tuple` [`pathlib.Path`, `pathlib.Path`, `pathlib.Path`]
+        Work dir, events dir and job script (fixture).
+    """
+    workdir, events_dir, script = live_dirs
+    gwf = make_workflow(make_run_name("abort"))
+    gwf.add_job(make_job("sibling", "label1", script, events_dir, sleep=120))
+    gwf.add_job(
+        make_job(
+            "aborter",
+            "label1",
+            script,
+            events_dir,
+            sleep=5,
+            exit_code=7,
+            abort_on_value=7,
+            abort_return_value=3,
+        )
+    )
+    gwf.add_job(make_job("child_of_aborter", "label2", script, events_dir), ["aborter"], None)
+    gwf.add_final(make_job("finalJob", "finalJob", script, events_dir))
+
+    run = submit_and_wait(live_service, make_live_config(), gwf, workdir, events_dir)
+    events = run.events()
+
+    assert run.state == WmsStates.FAILED, run.describe()
+    assert events["aborter"].exit_codes == [7]
+    assert "child_of_aborter" not in events
+    assert not events.get("sibling") or not events["sibling"].ends, "sibling should have been removed"
+    assert "finalJob" in events
+
+
+def test_cancel(live_service, live_dirs):
+    """Cancelling a running run removes its jobs; only the final job runs.
+
+    DAGMan still runs the final node after the DAG is removed (so it can
+    record what happened); its POST script then reports the removal. The
+    test cancels once, so the final job runs to completion.
+
+    Parameters
+    ----------
+    live_service : `lsst.ctrl.bps.htcondor.HTCondorService`
+        Service for the reachable pool (fixture).
+    live_dirs : `tuple` [`pathlib.Path`, `pathlib.Path`, `pathlib.Path`]
+        Work dir, events dir and job script (fixture).
+    """
+    workdir, events_dir, script = live_dirs
+    gwf = make_workflow(make_run_name("cancel"))
+    gwf.add_job(make_job("long", "label1", script, events_dir, sleep=300))
+    gwf.add_job(make_job("child_of_long", "label2", script, events_dir), ["long"], None)
+    gwf.add_final(make_job("finalJob", "finalJob", script, events_dir))
+
+    submitted = submit_workflow(live_service, make_live_config(), gwf, workdir, events_dir)
+    with cancel_on_error(live_service, submitted):
+        wait_for_start(live_service, submitted, "long")
+        deleted, message = live_service.cancel(submitted.run_id)
+        assert deleted, message
+    run = wait_for_run(live_service, submitted)
+    events = run.events()
+
+    assert run.state == WmsStates.DELETED, run.describe()
+    assert not events["long"].ends, "long should have been removed while running"
+    assert "child_of_long" not in events
+    assert events["finalJob"].exit_codes == [0]
+    states = {job.name: job.state for job in run.report.jobs or []}
+    assert states == {
+        "long": WmsStates.DELETED,
+        "child_of_long": WmsStates.PRUNED,
+        "finalJob": WmsStates.SUCCEEDED,
+    }, run.describe()
+
+
+def test_status(live_service, live_dirs):
+    """`HTCondorService.get_status` gives the run's state by id and by path.
+
+    Checked while the run's job is running and after the run has succeeded.
+
+    Parameters
+    ----------
+    live_service : `lsst.ctrl.bps.htcondor.HTCondorService`
+        Service for the reachable pool (fixture).
+    live_dirs : `tuple` [`pathlib.Path`, `pathlib.Path`, `pathlib.Path`]
+        Work dir, events dir and job script (fixture).
+    """
+    workdir, events_dir, script = live_dirs
+    gwf = make_workflow(make_run_name("status"))
+    gwf.add_job(make_job("job", "label1", script, events_dir, sleep=15))
+    gwf.add_final(make_job("finalJob", "finalJob", script, events_dir))
+
+    submitted = submit_workflow(live_service, make_live_config(), gwf, workdir, events_dir)
+    path = str(submitted.submit_path)
+    with cancel_on_error(live_service, submitted):
+        wait_for_start(live_service, submitted, "job")
+        running = {
+            "by_id": live_service.get_status(submitted.run_id)[0],
+            "by_path": live_service.get_status(path)[0],
+        }
+    run = wait_for_run(live_service, submitted)
+    finished = {
+        "by_id": live_service.get_status(submitted.run_id)[0],
+        "by_path": live_service.get_status(path)[0],
+    }
+
+    assert run.state == WmsStates.SUCCEEDED, run.describe()
+    assert running == dict.fromkeys(running, WmsStates.RUNNING)
+    assert finished == dict.fromkeys(finished, WmsStates.SUCCEEDED)
+
+
+def test_list_submitted_jobs(live_service, live_dirs):
+    """`HTCondorService.list_submitted_jobs` shows a run's DAG while queued.
+
+    Looked up by id, by submit path and by user while the run's job is
+    running: only the DAG is listed, not its jobs. With no id and no user,
+    nothing is listed, so a bare ``bps cancel`` cancels nothing. Once the run
+    is done and the DAG has left the queue, it is no longer listed, by id or
+    by path.
+
+    Parameters
+    ----------
+    live_service : `lsst.ctrl.bps.htcondor.HTCondorService`
+        Service for the reachable pool (fixture).
+    live_dirs : `tuple` [`pathlib.Path`, `pathlib.Path`, `pathlib.Path`]
+        Work dir, events dir and job script (fixture).
+    """
+    workdir, events_dir, script = live_dirs
+    gwf = make_workflow(make_run_name("listing"))
+    gwf.add_job(make_job("job", "label1", script, events_dir, sleep=15))
+    gwf.add_final(make_job("finalJob", "finalJob", script, events_dir))
+
+    submitted = submit_workflow(live_service, make_live_config(), gwf, workdir, events_dir)
+    path = str(submitted.submit_path)
+    # A listed id is the DAG's local id ("1234.0") or its global id
+    # ("<schedd>#1234.0#<time>").
+    cluster = int(float(submitted.run_id))
+
+    def is_the_dag(listed_id):
+        return listed_id in (submitted.run_id, f"{cluster}.0") or f"#{cluster}.0#" in listed_id
+
+    with cancel_on_error(live_service, submitted):
+        wait_for_start(live_service, submitted, "job")
+        # While the run's job is running (the DAG is in the queue).
+        queued_by_id = live_service.list_submitted_jobs(wms_id=submitted.run_id)
+        queued_by_path = live_service.list_submitted_jobs(wms_id=path)
+        queued_by_user = live_service.list_submitted_jobs(user=getpass.getuser())
+        queued_no_filter = live_service.list_submitted_jobs()
+    run = wait_for_run(live_service, submitted)
+    # wait_for_run returns once the DAG has left the queue.
+    gone_by_id = live_service.list_submitted_jobs(wms_id=submitted.run_id)
+    gone_by_path = live_service.list_submitted_jobs(wms_id=path)
+
+    assert run.state == WmsStates.SUCCEEDED, run.describe()
+    for listed in (queued_by_id, queued_by_path):
+        assert len(listed) == 1 and is_the_dag(listed[0]), listed
+    assert any(is_the_dag(job_id) for job_id in queued_by_user), queued_by_user
+    assert queued_no_filter == []
+    assert gone_by_id == []
+    assert gone_by_path == []
+
+
+def test_report_by_id_and_path(live_service, live_dirs):
+    """A finished run's report is the same by run id and by submit path.
+
+    By id, the report comes from the schedd's queue and history merged with
+    the submit dir's files; by path, from those files alone. Once the DAG
+    has left the queue neither changes, so they can be read one after the
+    other. Needs a pool that keeps job history.
+
+    Parameters
+    ----------
+    live_service : `lsst.ctrl.bps.htcondor.HTCondorService`
+        Service for the reachable pool (fixture).
+    live_dirs : `tuple` [`pathlib.Path`, `pathlib.Path`, `pathlib.Path`]
+        Work dir, events dir and job script (fixture).
+    """
+    workdir, events_dir, script = live_dirs
+    gwf = make_workflow(make_run_name("report_ids"))
+    gwf.add_job(make_job("good", "label1", script, events_dir))
+    gwf.add_job(make_job("bad", "label2", script, events_dir, exit_code=3), ["good"], None)
+    gwf.add_job(make_job("child_of_bad", "label3", script, events_dir), ["bad"], None)
+    gwf.add_final(make_job("finalJob", "finalJob", script, events_dir))
+
+    # What a report by id and by path should agree on.
+    def summary(report):
+        return {
+            "state": report.state,
+            "counts": dict(report.job_state_counts or {}),
+            "jobs": {job.name: (job.label, job.state) for job in report.jobs or []},
+        }
+
+    run = submit_and_wait(live_service, make_live_config(), gwf, workdir, events_dir)
+    reports, message = live_service.report(wms_workflow_id=run.run_id, hist=1)
+
+    assert run.state == WmsStates.FAILED, run.describe()
+    assert len(reports) == 1, message
+    assert summary(reports[0]) == summary(run.report)
 
 
 @pytest.mark.parametrize("in_group", [False, True], ids=["plain", "in_group"])
@@ -591,6 +1148,258 @@ def test_memory_scaling(request, live_service, live_dirs, how, hits_limit):
     expected_memory = [request_memory * 2**i for i in range(expected_attempts)]
     assert hungry.memory == expected_memory, details
     assert hungry.memory[-1] <= memory_limit
+
+
+def test_final_job_memory_scaling(live_service, live_dirs):
+    """A final job that runs out of memory is retried with more memory.
+
+    The final job gets the same memory rules as the other jobs.  bps runs it
+    as a bash script, so running out of memory shows up as an exit code above
+    128 (here 137), which the plugin's own hold rule catches; this doesn't
+    need a pool that enforces memory.
+
+    Parameters
+    ----------
+    live_service : `lsst.ctrl.bps.htcondor.HTCondorService`
+        Service for the reachable pool (fixture).
+    live_dirs : `tuple` [`pathlib.Path`, `pathlib.Path`, `pathlib.Path`]
+        Work dir, events dir and job script (fixture).
+    """
+    workdir, events_dir, script = live_dirs
+    gwf = make_workflow(make_run_name("final_memory"))
+    gwf.add_job(make_job("good", "label1", script, events_dir))
+    gwf.add_final(
+        make_job(
+            "finalJob",
+            "finalJob",
+            script,
+            events_dir,
+            fail_attempts=1,
+            fail_code=137,
+            request_memory=1024,
+            memory_multiplier=2.0,
+            number_of_retries=5,
+            profile={"requirements": _EXACT_SLOT},
+        )
+    )
+
+    config = make_live_config(memoryLimit=4096)
+    run = submit_and_wait(live_service, config, gwf, workdir, events_dir, timeout=900)
+    final = run.events()["finalJob"]
+    holds = run.holds("finalJob")
+    details = f"{run.describe()}\nholds: {holds}\nevents: {final}"
+
+    assert run.state == WmsStates.SUCCEEDED, details
+    assert final.exit_codes == [137, 0], details
+    assert set(holds) == _EXIT_HOLD and len(holds) == 1, details
+    assert final.memory == [1024, 2048], details
+
+
+_BAD_COMMAND_HOLD_CODE = 6  # HTCondor couldn't start the executable
+
+
+def _held_job_workflow(name, workdir, events_dir, script, *, bad_command=False, **job_kwargs):
+    """Make a workflow whose job "held" gets held, with a child and a final
+    job.
+
+    Parameters
+    ----------
+    name : `str`
+        Name for `make_run_name`.
+    workdir : `pathlib.Path`
+        Work dir of the run.
+    events_dir : `pathlib.Path`
+        Directory where the jobs record their events.
+    script : `pathlib.Path`
+        Path to the live job script.
+    bad_command : `bool`, optional
+        If True, "held" runs a script that doesn't exist, so HTCondor
+        holds every attempt (``_BAD_COMMAND_HOLD_CODE``).
+    **job_kwargs
+        Other `make_job` arguments for "held".
+
+    Returns
+    -------
+    gwf : `lsst.ctrl.bps.GenericWorkflow`
+        The workflow.
+    """
+    held_script = workdir / "no_such_script.sh" if bad_command else script
+    gwf = make_workflow(make_run_name(name))
+    gwf.add_job(make_job("held", "label1", held_script, events_dir, **job_kwargs))
+    # Not "child": that is a DAGMan keyword and can't be a node name.
+    gwf.add_job(make_job("after_held", "label2", script, events_dir), ["held"], None)
+    gwf.add_final(make_job("finalJob", "finalJob", script, events_dir))
+    return gwf
+
+
+# case: (job kwargs, hold code of every attempt). Each attempt that can't
+# start its executable takes about 20 s before HTCondor holds it, so the
+# bad-command case gets only one retry. Without memory_multiplier, nothing
+# but a user releaseExpr releases the plugin's exit hold.
+_USER_RELEASE_CASES = {
+    "badcmd": ({"bad_command": True, "number_of_retries": 1}, _BAD_COMMAND_HOLD_CODE),
+    "exit137": ({"fail_code": 137, "fail_attempts": 5, "number_of_retries": 1}, BPS_EXIT_HOLD_CODE),
+}
+
+
+@pytest.mark.parametrize("case", list(_USER_RELEASE_CASES))
+def test_user_release_expr(live_service, live_dirs, case):
+    """A user ``releaseExpr`` releases the holds it matches.
+
+    The job is held on every attempt, and only the user's expression
+    (``HoldReasonCode`` of that hold) releases it, until its retries run
+    out.
+
+    Parameters
+    ----------
+    live_service : `lsst.ctrl.bps.htcondor.HTCondorService`
+        Service for the reachable pool (fixture).
+    live_dirs : `tuple` [`pathlib.Path`, `pathlib.Path`, `pathlib.Path`]
+        Work dir, events dir and job script (fixture).
+    case : `str`
+        Key of ``_USER_RELEASE_CASES``.
+    """
+    job_kwargs, hold_code = _USER_RELEASE_CASES[case]
+    workdir, events_dir, script = live_dirs
+    gwf = _held_job_workflow(f"release_{case}", workdir, events_dir, script, **job_kwargs)
+    config = make_live_config(releaseExpr=f"HoldReasonCode =?= {hold_code}")
+
+    run = submit_and_wait(live_service, config, gwf, workdir, events_dir)
+    holds = run.holds("held")
+    states = {job.name: job.state for job in run.report.jobs or []}
+
+    assert run.state == WmsStates.FAILED, run.describe()
+    # Every attempt was held; all but the last were released.
+    assert len(holds) == job_kwargs["number_of_retries"] + 1, holds
+    assert {code for code, _ in holds} == {hold_code}, holds
+    assert states.get("after_held") == WmsStates.PRUNED, run.describe()
+
+
+# case: (job kwargs, releaseExpr). The bad-command hold has no rule that
+# releases it; the exit hold (no memory_multiplier) has only a user
+# releaseExpr, here one for another hold.
+_UNMATCHED_HOLD_CASES = {
+    "badcmd_no_expr": ({"bad_command": True, "number_of_retries": 2}, None),
+    "exit137_other_expr": (
+        {"fail_code": 137, "fail_attempts": 5, "number_of_retries": 2},
+        f"HoldReasonCode =?= {_BAD_COMMAND_HOLD_CODE}",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(_UNMATCHED_HOLD_CASES))
+def test_unmatched_hold_stays_held(live_service, live_dirs, case):
+    """A hold that no release rule matches stays held.
+
+    The plugin's own release rules (memory holds, output-transfer holds)
+    and the user's ``releaseExpr``, if any, don't match the hold. The test
+    waits two ``PERIODIC_EXPR_INTERVAL``, checks the job is still held, and
+    then cancels the run.
+
+    Parameters
+    ----------
+    live_service : `lsst.ctrl.bps.htcondor.HTCondorService`
+        Service for the reachable pool (fixture).
+    live_dirs : `tuple` [`pathlib.Path`, `pathlib.Path`, `pathlib.Path`]
+        Work dir, events dir and job script (fixture).
+    case : `str`
+        Key of ``_UNMATCHED_HOLD_CASES``.
+    """
+    job_kwargs, release_expr = _UNMATCHED_HOLD_CASES[case]
+    workdir, events_dir, script = live_dirs
+    gwf = _held_job_workflow(f"unmatched_{case}", workdir, events_dir, script, **job_kwargs)
+    config_values = {} if release_expr is None else {"releaseExpr": release_expr}
+    submitted = submit_workflow(live_service, make_live_config(**config_values), gwf, workdir, events_dir)
+
+    # The ads of the run's held node jobs, keyed by job name.
+    def held_jobs():
+        schedd = htcondor2.Schedd(htcondor2.Collector().locate(htcondor2.DaemonTypes.Schedd))
+        ads = schedd.query(
+            constraint=f"DAGManJobId == {int(float(submitted.run_id))} && JobStatus == 5",
+            projection=["bps_job_name", "HoldReasonCode", "HoldReasonSubCode", "NumJobStarts"],
+        )
+        return {ad["bps_job_name"]: ad for ad in ads}
+
+    # No rule releases this hold, so the run never ends on its own. Wait
+    # for the hold, give the schedd time to release or remove the job if
+    # some rule did match, then check it is still held and remove the run.
+    # The schedd evaluates periodic_release and periodic_remove every
+    # PERIODIC_EXPR_INTERVAL.
+    interval = float(htcondor2.param.get("PERIODIC_EXPR_INTERVAL", 60))
+    deadline = time.monotonic() + 180
+    with cancel_on_error(live_service, submitted):
+        while "held" not in (held := held_jobs()):
+            assert time.monotonic() < deadline, "the job was never held"
+            time.sleep(1)
+        first_hold = held["held"]
+        # Two intervals: at least one full evaluation after the hold, even if
+        # the hold came just after an evaluation.
+        time.sleep(2 * interval + 2)
+        still_held = held_jobs()
+    # Cancel before the asserts, so a failed assert doesn't leave a held DAG
+    # on the pool.
+    live_service.cancel(submitted.run_id)
+    run = wait_for_run(live_service, submitted)
+
+    assert "held" in still_held, f"released or removed although no rule matches {first_hold}"
+    # Same NumJobStarts: not released and held again while we slept.
+    assert still_held["held"]["NumJobStarts"] == first_hold["NumJobStarts"], (first_hold, still_held)
+    assert "after_held" not in run.events()
+
+
+def test_user_release_expr_at_memory_limit(live_service, live_dirs):
+    """A user ``releaseExpr`` also releases a memory hold at the limit.
+
+    The job runs out of memory (exit 137) on every attempt. The plugin's
+    memory rule releases it with twice the memory up to ``memoryLimit``;
+    the user's ``True`` then keeps releasing it at the limit until its
+    retries run out.
+
+    Parameters
+    ----------
+    live_service : `lsst.ctrl.bps.htcondor.HTCondorService`
+        Service for the reachable pool (fixture).
+    live_dirs : `tuple` [`pathlib.Path`, `pathlib.Path`, `pathlib.Path`]
+        Work dir, events dir and job script (fixture).
+    """
+    workdir, events_dir, script = live_dirs
+    gwf = _held_job_workflow(
+        "release_at_limit",
+        workdir,
+        events_dir,
+        script,
+        fail_code=137,
+        fail_attempts=5,
+        number_of_retries=2,
+        request_memory=1024,
+        memory_multiplier=2.0,
+    )
+    config = make_live_config(memoryLimit=2048, releaseExpr="True")
+
+    run = submit_and_wait(live_service, config, gwf, workdir, events_dir)
+    held = run.events()["held"]
+    holds = run.holds("held")
+    states = {job.name: job.state for job in run.report.jobs or []}
+
+    assert run.state == WmsStates.FAILED, run.describe()
+    assert states.get("after_held") == WmsStates.PRUNED, run.describe()
+    assert set(holds) == _EXIT_HOLD, holds
+    # The second attempt already had memoryLimit, where periodic_remove
+    # would remove it, but the user's "True" releases it too and the
+    # release wins: it reruns at the limit until retries run out.
+    # This records current behavior, not an endorsement: a user
+    # releaseExpr matching memory holds (e.g., ap_pipe's campaign
+    # default "HoldReasonCode >= 6" matches HTCondor's memory holds,
+    # whose code is HTC_JOB_OUT_OF_RESOURCES) wastes the remaining
+    # retries at the limit. The plugin's own release rule already
+    # stops at the limit, but periodic_release ORs the user's
+    # releaseExpr in unchanged. If the plugin starts keeping the
+    # user's releaseExpr from releasing a memory hold at the limit
+    # (so periodic_remove removes the job, as it does without a
+    # releaseExpr), change these two assertions (then: 2 holds,
+    # memory [1024, 2048]).
+    assert len(holds) == 3, holds
+    assert held.memory == [1024, 2048, 2048], held
 
 
 @pytest.mark.parametrize(

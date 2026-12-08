@@ -47,6 +47,7 @@ from .htc_live_utils import (
     _PROBE_SCRIPT,
     _SESSION_NAME_RE,
     DEFAULT_KEEP_SESSIONS,
+    JOB_ENV_PREFIX,
     JOB_SCRIPT,
     LIVE_ENV_VAR,
     LIVE_KEEP_ENV_VAR,
@@ -54,6 +55,7 @@ from .htc_live_utils import (
     LIVE_TMPDIR_ENV_VAR,
     NO_PYTHON_EXIT_CODE,
     MemoryProbe,
+    cancel_on_error,
     fill_job_script,
     live_base_dir,
     live_keep_sessions,
@@ -123,10 +125,38 @@ def test_schedd_version(ad, expected):
     assert schedd_version(ad) == expected
 
 
+class _FakeService:
+    """Stands in for `HTCondorService`: records the runs it cancels."""
+
+    def __init__(self):
+        self.cancelled = []
+
+    def cancel(self, run_id):
+        self.cancelled.append(run_id)
+        return True, ""
+
+
+def test_cancel_on_error():
+    """The run's DAG is removed if the block fails, and only then."""
+    service = _FakeService()
+    submitted = types.SimpleNamespace(run_id="1234.0", name="bpslive_test")
+
+    with cancel_on_error(service, submitted):
+        pass
+    assert service.cancelled == []
+
+    with pytest.raises(AssertionError), cancel_on_error(service, submitted):
+        raise AssertionError("a failed check")
+    assert service.cancelled == ["1234.0"]
+
+
 @pytest.mark.parametrize(
     ("template", "expected"),
     [
-        (JOB_SCRIPT, [f"alloc_status={NO_PYTHON_EXIT_CODE}\n"]),
+        (
+            JOB_SCRIPT,
+            [f"alloc_status={NO_PYTHON_EXIT_CODE}\n", f"env | grep '^{JOB_ENV_PREFIX}'"],
+        ),
         (_PROBE_SCRIPT, [f"pick_python || exit {NO_PYTHON_EXIT_CODE}\n"]),
     ],
     ids=["job", "probe"],
