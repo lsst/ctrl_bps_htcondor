@@ -637,7 +637,7 @@ def htc_submit_dag(sub: Submit):
 
     # Suppress stdout during job submission seen with v24 where the
     # dagman submit description is dumped to stdout.
-    with contextlib.redirect_stdout(open(os.devnull, "w")):  # pragma: no cover
+    with open(os.devnull, "w") as devnull, contextlib.redirect_stdout(devnull):  # pragma: no cover
         # If Schedd.submit() fails, the method will raise an exception.
         # Usually, that implies issues with the HTCondor pool which BPS
         # can't address.  Hence, no effort is made to handle the exception.
