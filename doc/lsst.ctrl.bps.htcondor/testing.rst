@@ -48,6 +48,10 @@ being wrong with the plugin. On pools of glideins started with
 enforcement tests to fail: glideins don't currently run jobs in cgroups, so
 HTCondor doesn't hold jobs that use too much memory.
 
+The live tests have been run with HTCondor 24.0 and 25.0 clients against
+Linux pools running the HTCondor 24.0 and 25.0 stable series. Other
+versions and operating systems may work but haven't been tested.
+
 * An HTCondor schedd you can submit to. The tests find it the same way
   ``bps submit`` does (``CONDOR_CONFIG``), and your own HTCondor settings
   apply to them as they do to ``bps submit``: ``~/.condor/user_config`` and
@@ -58,6 +62,13 @@ HTCondor doesn't hold jobs that use too much memory.
   test output says why (with ``scons``, in
   ``tests/.tests/pytest-ctrl_bps_htcondor.xml.out``; every test's skip reason
   is also in ``tests/.tests/pytest-ctrl_bps_htcondor.xml``).
+* HTCondor clients that work with that pool. The DAGs run with the
+  ``condor_dagman`` of the HTCondor installation whose Python bindings the
+  tests use (e.g., the stack's), not the pool's. If every DAG stops within
+  seconds and its ``*.dag.dagman.out`` ends with an ``ERROR`` line, compare
+  the DAGMan version at the top of that file with the pool's; with a pool
+  newer than the clients, use the pool's own HTCondor installation for the
+  clients instead.
 * A directory for the runs on a file system shared by the submitting machine
   and every execute node. The tests run with ``bpsUseShared: True``, and
   their jobs write what they did directly into the run directory, including
@@ -185,6 +196,12 @@ minutes:
      - 5
      - 1
      - The schedd evaluating its jobs and updating the collector.
+   * - ``SCHEDD_INTERVAL``
+     - 300
+     - 5
+     - Matching a job that is idle again, for example after HTCondor failed
+       to start it on a slot; on some HTCondor versions the negotiator only
+       learns of it at the schedd's next regular update.
    * - ``UPDATE_INTERVAL``
      - 300
      - 5
