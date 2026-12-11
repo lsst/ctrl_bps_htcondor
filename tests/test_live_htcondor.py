@@ -717,6 +717,7 @@ def test_abort_on_value(live_service, live_dirs):
     gwf.add_job(make_job("child_of_aborter", "label2", script, events_dir), ["aborter"], None)
     gwf.add_final(make_job("finalJob", "finalJob", script, events_dir))
 
+    # cover-note: strict xfail: the submit raises (plugin bug).
     run = submit_and_wait(live_service, make_live_config(), gwf, workdir, events_dir)
     events = run.events()
 
@@ -1045,6 +1046,7 @@ def memory_enforcement(live_service, live_session_dir):
     print(f"\n{probe.describe()}")
     if not probe.enforced:  # pragma: no cover
         pytest.fail(probe.describe())
+    # cover-note: only if the pool enforces memory.
     return probe
 
 
@@ -1063,6 +1065,7 @@ def test_pool_enforces_memory_limit(memory_enforcement):
     memory_enforcement : `MemoryProbe`
         Result of probing the pool's memory enforcement (fixture).
     """
+    # cover-note: only if the pool enforces memory.
     probe = memory_enforcement
     assert (probe.hold_code, probe.hold_subcode) in _HTCONDOR_MEMORY_HOLDS, probe.describe()
 

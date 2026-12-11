@@ -1253,6 +1253,7 @@ def probe_memory_enforcement(
                 )
             ad = ads[0]
             if ad.get("JobStatus") == 5:
+                # cover-note: only if the pool enforces memory.
                 code = ad.get("HoldReasonCode")
                 subcode = ad.get("HoldReasonSubCode")
                 if code != HTC_JOB_OUT_OF_RESOURCES:  # pragma: no cover
