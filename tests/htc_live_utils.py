@@ -47,6 +47,7 @@ from __future__ import annotations
 __all__ = [
     "DEFAULT_KEEP_SESSIONS",
     "DEFAULT_LIVE_DIR",
+    "EXACT_SLOT_REQUIREMENTS",
     "JOB_ENV_PREFIX",
     "LIVE_ENV_VAR",
     "LIVE_KEEP_ENV_VAR",
@@ -1074,6 +1075,17 @@ def restart_and_wait(
     return _wait_and_report(service, run.name, run.submit_path, run_id, run.events_dir, start, timeout, poll)
 
 
+EXACT_SLOT_REQUIREMENTS = "TARGET.DynamicSlot =!= true || TARGET.Memory <= MY.RequestMemory"
+"""Requirements that keep a job out of bigger reused dynamic slots.
+
+The schedd reuses claims: a job may land in a bigger dynamic slot left by an
+earlier job of the same user (e.g. another test), and the cgroup limit is
+the slot's size, not request_memory. Jobs that must hit their own
+request_memory take only dynamic slots no bigger than the request (the
+requests in the live tests are multiples of 128 MB, so HTCondor's rounding
+doesn't matter).
+"""
+
 # The probe job: pick python as the live jobs do, then run _ALLOC_SCRIPT.
 _PROBE_SCRIPT = """\
 #!/bin/bash
@@ -1159,7 +1171,10 @@ def probe_memory_enforcement(
 
     Submits one plain job (no DAG, none of the plugin's hold rules) that
     allocates ``alloc_mb`` with ``request_memory = request_mb``. On a pool
-    that enforces memory, HTCondor holds it with HoldReasonCode 34.
+    that enforces memory, HTCondor holds it with HoldReasonCode 34. The job
+    takes only a slot no bigger than its request
+    (`EXACT_SLOT_REQUIREMENTS`), so a reused bigger claim can't hide the
+    enforcement.
 
     Parameters
     ----------
@@ -1201,6 +1216,7 @@ def probe_memory_enforcement(
             "should_transfer_files": "NO",
             "request_memory": str(request_mb),
             "request_cpus": "1",
+            "requirements": EXACT_SLOT_REQUIREMENTS,
             "initialdir": str(directory),
             "output": "probe.$(Cluster).out",
             "error": "probe.$(Cluster).err",

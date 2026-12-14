@@ -76,6 +76,7 @@ from lsst.ctrl.bps.htcondor.constants import (
 )
 
 from .htc_live_utils import (
+    EXACT_SLOT_REQUIREMENTS,
     JOB_ENV_PREFIX,
     LIVE_ENV_VAR,
     LIVE_SESSION_KEY,
@@ -1005,12 +1006,6 @@ def test_group_failure(live_service, live_dirs, blocking):
 # against what the pool really does.
 _EXIT_HOLD = {(BPS_EXIT_HOLD_CODE, BPS_EXIT_HOLD_SUBCODE)}
 _HTCONDOR_MEMORY_HOLDS = {(HTC_JOB_OUT_OF_RESOURCES, subcode) for subcode in HTC_MEMORY_HOLD_SUBCODES}
-# The schedd reuses claims: a retry may land in a bigger dynamic slot left
-# by an earlier job of the same user (e.g. another test), and the cgroup
-# limit is the slot's size, not request_memory. Only take dynamic slots
-# no bigger than the request (requests here are multiples of 128 MB, so
-# HTCondor's rounding doesn't matter).
-_EXACT_SLOT = "TARGET.DynamicSlot =!= true || TARGET.Memory <= MY.RequestMemory"
 _OOM_CASES = {
     # how: (job kwargs, request_memory, memoryLimit per outcome, holds)
     "exit137": ({"fail_code": 137}, 1024, (4096, 2048), _EXIT_HOLD),
@@ -1117,6 +1112,18 @@ def test_memory_scaling(request, live_service, live_dirs, how, hits_limit):
     memory_limit = limits[1] if hits_limit else limits[0]
 
     workdir, events_dir, script = live_dirs
+    profile = {"requirements": EXACT_SLOT_REQUIREMENTS}
+    if how == "cgroup":
+        # A job that HTCondor kills for its memory uses ON_EXIT instead of the
+        # plugin's ON_EXIT_OR_EVICT.  With ON_EXIT_OR_EVICT the shadow exits on
+        # the hold, while the starter tries to transfer output on the
+        # eviction; the hold then comes ~20 s late, and sometimes the starter
+        # never finishes and keeps its slot until the startd's
+        # MachineMaxVacateTime (600 s by default). On a pool with few slots
+        # that starves the other tests (seen on HTCondor 25.0.14). ON_EXIT
+        # loses nothing here: on a memory hold the partial output that
+        # ON_EXIT_OR_EVICT should save isn't saved either.
+        profile["when_to_transfer_output"] = "ON_EXIT"
     gwf = make_workflow(make_run_name(f"memory_{how}"))
     gwf.add_job(
         make_job(
@@ -1127,7 +1134,7 @@ def test_memory_scaling(request, live_service, live_dirs, how, hits_limit):
             request_memory=request_memory,
             memory_multiplier=2.0,
             number_of_retries=5,
-            profile={"requirements": _EXACT_SLOT},
+            profile=profile,
             **job_kwargs,
         )
     )
@@ -1179,7 +1186,7 @@ def test_final_job_memory_scaling(live_service, live_dirs):
             request_memory=1024,
             memory_multiplier=2.0,
             number_of_retries=5,
-            profile={"requirements": _EXACT_SLOT},
+            profile={"requirements": EXACT_SLOT_REQUIREMENTS},
         )
     )
 
@@ -1373,6 +1380,8 @@ def test_user_release_expr_at_memory_limit(live_service, live_dirs):
         number_of_retries=2,
         request_memory=1024,
         memory_multiplier=2.0,
+        # The test checks each attempt's slot size.
+        profile={"requirements": EXACT_SLOT_REQUIREMENTS},
     )
     config = make_live_config(memoryLimit=2048, releaseExpr="True")
 
