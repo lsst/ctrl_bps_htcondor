@@ -1595,8 +1595,12 @@ class HtcCreateSubmitFromDagTestCase(unittest.TestCase):
             submit = lssthtc.htc_create_submit_from_dag(str(dag_filename), {"MaxIdle": 37})
             self.assertIn("-MaxIdle 37", submit["arguments"])
 
-    @patch.dict(os.environ, {})
+    @patch.dict(os.environ)  # restores the variable popped below
     def testMaxJobsIdleParam(self):
+        # A value from the user's environment (e.g., forwarded by scons for
+        # the live tests) would win over the param being tested.
+        os.environ.pop("_CONDOR_DAGMAN_MAX_JOBS_IDLE", None)
+
         def _fake_params_contains(key):
             if key == "DAGMAN_MAX_JOBS_IDLE":
                 return True
@@ -1616,13 +1620,15 @@ class HtcCreateSubmitFromDagTestCase(unittest.TestCase):
                 submit = lssthtc.htc_create_submit_from_dag(str(dag_filename), {}, None)
                 self.assertIn("-MaxIdle 16", submit["arguments"])
 
-    @patch.dict(os.environ, {})
+    @patch.dict(os.environ)  # restores the variable popped below
     def testNoMaxJobsIdle(self):
         """Note: Since the produced arguments differ depending on
         HTCondor version when no MaxIdle passed to from_dag, not
         checking arguments string here.  Instead just making sure
         lssthtc code doesn't pass MaxIdle value to from_dag.
         """
+        # A value from the user's environment would be passed as MaxIdle.
+        os.environ.pop("_CONDOR_DAGMAN_MAX_JOBS_IDLE", None)
         with temporaryDirectory() as tmp_dir:
             copy2(f"{TESTDIR}/data/tiny_success/tiny_success.dag", tmp_dir)
             dag_filename = pathlib.Path(tmp_dir) / "tiny_success.dag"

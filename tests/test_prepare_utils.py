@@ -47,6 +47,13 @@ from lsst.ctrl.bps import (
     GenericWorkflowJob,
 )
 from lsst.ctrl.bps.htcondor import lssthtc, prepare_utils
+from lsst.ctrl.bps.htcondor.constants import (
+    BPS_EXIT_HOLD_CODE,
+    BPS_EXIT_HOLD_SUBCODE,
+    HTC_DISK_HOLD_SUBCODE,
+    HTC_JOB_OUT_OF_RESOURCES,
+    HTC_MEMORY_HOLD_SUBCODES,
+)
 from lsst.ctrl.bps.htcondor.htcondor_config import HTC_DEFAULTS_URI
 from lsst.ctrl.bps.tests.gw_test_utils import (
     make_3_label_workflow,
@@ -59,6 +66,15 @@ from lsst.utils.tests import temporaryDirectory
 logger = logging.getLogger("lsst.ctrl.bps.htcondor")
 
 TESTDIR = os.path.abspath(os.path.dirname(__file__))
+
+# The "held for running out of memory" part of the release/remove expressions.
+_MEMORY_HOLD_SUBCODES_EXPR = " || ".join(
+    f"HoldReasonSubCode =?= {subcode}" for subcode in HTC_MEMORY_HOLD_SUBCODES
+)
+_MEMORY_HOLD_EXPR = (
+    f"(HoldReasonCode =?= {HTC_JOB_OUT_OF_RESOURCES} && ({_MEMORY_HOLD_SUBCODES_EXPR}) || "
+    f"HoldReasonCode =?= {BPS_EXIT_HOLD_CODE} && HoldReasonSubCode =?= {BPS_EXIT_HOLD_SUBCODE})"
+)
 
 
 class TranslateJobCmdsTestCase(unittest.TestCase):
@@ -137,9 +153,7 @@ class TranslateJobCmdsTestCase(unittest.TestCase):
         htc_commands = prepare_utils._translate_job_cmds(self.cached_vals, None, gwjob)
         release = (
             "JobStatus == 5 && NumJobStarts <= JobMaxRetries && "
-            "(HoldReasonCode =?= 12 || (HoldReasonCode =?= 34 && "
-            "(HoldReasonSubCode =?= 0 || HoldReasonSubCode =?= 102) || "
-            "HoldReasonCode =?= 3 && HoldReasonSubCode =?= 34) && "
+            f"(HoldReasonCode =?= 12 || {_MEMORY_HOLD_EXPR} && "
             "min({int(2048 * pow(2, NumJobStarts - 1)), 32768}) < 32768)"
         )
         self.assertEqual(htc_commands["periodic_release"], release)
@@ -626,10 +640,7 @@ class CreatePeriodicReleaseExprTestCase(unittest.TestCase):
         results = prepare_utils._create_periodic_release_expr(2048, 2, 32768, "")
         truth = (
             "JobStatus == 5 && NumJobStarts <= JobMaxRetries && "
-            "(HoldReasonCode =?= 12 || "
-            "(HoldReasonCode =?= 34 && "
-            "(HoldReasonSubCode =?= 0 || HoldReasonSubCode =?= 102) || "
-            "HoldReasonCode =?= 3 && HoldReasonSubCode =?= 34) && "
+            f"(HoldReasonCode =?= 12 || {_MEMORY_HOLD_EXPR} && "
             "min({int(2048 * pow(2, NumJobStarts - 1)), 32768}) < 32768)"
         )
         self.assertEqual(results, truth)
@@ -655,9 +666,7 @@ class CreatePeriodicReleaseExprTestCase(unittest.TestCase):
         results = prepare_utils._create_periodic_release_expr(2048, 2, 32768, "True")
         truth = (
             "JobStatus == 5 && NumJobStarts <= JobMaxRetries && "
-            "(HoldReasonCode =?= 12 || (HoldReasonCode =?= 34 && "
-            "(HoldReasonSubCode =?= 0 || HoldReasonSubCode =?= 102) || "
-            "HoldReasonCode =?= 3 && HoldReasonSubCode =?= 34) && "
+            f"(HoldReasonCode =?= 12 || {_MEMORY_HOLD_EXPR} && "
             "min({int(2048 * pow(2, NumJobStarts - 1)), 32768}) < 32768 || "
             "HoldReasonCode =!= 1 && True)"
         )
@@ -684,9 +693,7 @@ class CreatePeriodicRemoveExprTestCase(unittest.TestCase):
         results = prepare_utils._create_periodic_remove_expr(2048, 2, 32768)
         truth = (
             "JobStatus == 5 && (NumJobStarts > JobMaxRetries || "
-            "((HoldReasonCode =?= 34 && "
-            "(HoldReasonSubCode =?= 0 || HoldReasonSubCode =?= 102) || "
-            "HoldReasonCode =?= 3 && HoldReasonSubCode =?= 34) && "
+            f"({_MEMORY_HOLD_EXPR} && "
             "min({int(2048 * pow(2, NumJobStarts - 1)), 32768}) == 32768))"
         )
         self.assertEqual(results, truth)
@@ -697,10 +704,10 @@ class MemoryHoldExprTestCase(unittest.TestCase):
 
     # (HoldReasonCode, HoldReasonSubCode) -> whether it means "out of memory".
     HOLDS = {
-        (34, 0): True,  # HTCondor before late 24.0 releases
-        (34, 102): True,  # HTCondor late 24.0+: memory exceeded
-        (3, 34): True,  # the plugin's own on_exit_hold
-        (34, 104): False,  # disk exceeded: more memory won't help
+        # HTCondor memory enforcement (see HTC_MEMORY_HOLD_SUBCODES).
+        **{(HTC_JOB_OUT_OF_RESOURCES, subcode): True for subcode in HTC_MEMORY_HOLD_SUBCODES},
+        (BPS_EXIT_HOLD_CODE, BPS_EXIT_HOLD_SUBCODE): True,  # the plugin's own on_exit_hold
+        (HTC_JOB_OUT_OF_RESOURCES, HTC_DISK_HOLD_SUBCODE): False,  # disk: more memory won't help
         (12, 2): False,  # transfer output failed
         (1, 0): False,  # held by user
     }
