@@ -154,6 +154,13 @@ class TranslateJobCmdsTestCase(unittest.TestCase):
         self.assertEqual(htc_commands["periodic_remove"], remove)
         self.assertEqual(htc_commands["max_retries"], 0)
 
+    def testConcurrencyLimit(self):
+        gwjob = GenericWorkflowJob("concurrencyLimit", "label1", executable=self.gw_exec)
+        gwjob.concurrency_limit = "db_limit"
+        htc_commands = prepare_utils._translate_job_cmds(self.cached_vals, None, gwjob)
+        lssthtc.HTCJob("concurrencyLimit").add_job_cmds(htc_commands)  # Raises for unknown commands.
+        self.assertEqual(htc_commands["concurrency_limits"], "db_limit")
+
     def testProfileJobCommands(self):
         requirement_str = 'Machine == "node01.cluster.local"'
         gwjob = GenericWorkflowJob("requirements", "label1", executable=self.gw_exec)

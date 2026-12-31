@@ -297,7 +297,7 @@ def _translate_job_cmds(cached_vals, generic_workflow, gwjob):
     # May need to move to special site-specific implementation if sites use
     # other mechanisms.
     if gwjob.concurrency_limit:
-        jobcmds["concurrency_limit"] = gwjob.concurrency_limit
+        jobcmds["concurrency_limits"] = gwjob.concurrency_limit
 
     # Handle command line
     new_job_cmds = _translate_command_line(cached_vals, generic_workflow, gwjob)
