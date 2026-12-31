@@ -29,6 +29,7 @@
 
 import logging
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -426,6 +427,32 @@ class RestartTestCase(unittest.TestCase):
             dag_ad = schedd_dag_info["schedd"]["2.0"]
             self.assertEqual(dag_ad["bps_job_summary"], "sum")
             self.assertEqual(dag_ad["bps_run_quanta"], "quanta")
+
+    @patch("lsst.ctrl.bps.htcondor.htcondor_service.htc_submit_dag")
+    @patch("lsst.ctrl.bps.htcondor.htcondor_service.htc_create_submit_from_file")
+    @patch("lsst.ctrl.bps.htcondor.htcondor_service.condor_q")
+    @patch("lsst.ctrl.bps.htcondor.htcondor_service._wms_id_to_dir")
+    def testBatchSubmission(self, mock_to_dir, mock_condor_q, mock_create, mock_submit):
+        """Restart failed groups if there is a control DAG."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
+            path = Path(tmpdir).resolve() / "submit"
+            shutil.copytree(f"{TESTDIR}/data/group_failed_1", path)
+            (path / "group_failed_1.dag.condor.sub").touch()
+            (path / "group_failed_1_ctrl.dag.condor.sub").touch()
+            (path / "group_failed_1_ctrl.dag.rescue001").write_text(
+                "# Nodes that failed: 1\n#   wms_lazy_payload,<ENDLIST>\n\nDONE preparePayloadWorkflow\n"
+            )
+            mock_to_dir.return_value = (path, htcondor_service.WmsIdType.PATH)
+            mock_condor_q.return_value = {}
+            mock_submit.return_value = {}
+            self.service.restart(str(path))
+
+            mock_create.assert_called_once_with("group_failed_1_ctrl.dag.condor.sub")
+            done = (path / "group_failed_1.dag.rescue001").read_text().splitlines()
+            self.assertIn("DONE wms_group_order1_val1a", done)
+            self.assertNotIn("DONE wms_group_order1_val1b", done)
+            status_file = "wms_group_order1_val1b/wms_group_order1_val1b.status.txt"
+            self.assertFalse((path / "subdags" / status_file).exists())
 
 
 class RunSubmissionChecksTestCase(unittest.TestCase):

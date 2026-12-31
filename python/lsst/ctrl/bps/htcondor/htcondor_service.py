@@ -30,6 +30,7 @@
 __all__ = ["HTCondorService"]
 
 
+import itertools
 import logging
 import os
 from importlib.metadata import version
@@ -262,8 +263,12 @@ class HTCondorService(BaseWmsService):
         old_dag_ad = next(iter(old_dag_info.values()))
 
         _LOG.info("Backing up select HTCondor files from previous run attempt")
-        rescue_files = sorted(wms_path.glob("*.rescue[0-9][0-9][0-9]"))
-        last_rescue_file = Path(rescue_files[-1]) if rescue_files else None
+        # The subdags of the ordering groups are in the payload DAG, not in the
+        # control DAG that a batch submission has in the same directory.
+        rescue_files = sorted(
+            path for path in wms_path.glob("*.rescue[0-9][0-9][0-9]") if not path.stem.endswith("_ctrl.dag")
+        )
+        last_rescue_file = rescue_files[-1] if rescue_files else None
         has_subdags = (wms_path / "subdags").exists()
         failed_subdags = None
         if last_rescue_file and has_subdags:
@@ -277,7 +282,12 @@ class HTCondorService(BaseWmsService):
         run_id, run_name, message = None, None, ""
         with chdir(wms_path):
             try:
-                dag_path = next(Path.cwd().glob("*.dag.condor.sub"))
+                # The control DAG, if there is one, runs the payload DAG.
+                dag_path = next(
+                    itertools.chain(
+                        Path.cwd().glob("*_ctrl.dag.condor.sub"), Path.cwd().glob("*.dag.condor.sub")
+                    )
+                )
             except StopIteration:
                 message = f"DAGMan submit description file not found in '{wms_path}'"
             else:
