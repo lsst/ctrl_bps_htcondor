@@ -297,7 +297,7 @@ def _translate_job_cmds(cached_vals, generic_workflow, gwjob):
     # May need to move to special site-specific implementation if sites use
     # other mechanisms.
     if gwjob.concurrency_limit:
-        jobcmds["concurrency_limit"] = gwjob.concurrency_limit
+        jobcmds["concurrency_limits"] = gwjob.concurrency_limit
 
     # Handle command line
     new_job_cmds = _translate_command_line(cached_vals, generic_workflow, gwjob)
@@ -399,11 +399,15 @@ def _translate_command_line(
             if isinstance(value, str):
                 value = _replace_wms_vars(value)
                 value = _fix_env(value)
-                value = htc_escape(value)
+                if use_htc_env:
+                    value = htc_escape(value)
+                else:
+                    value = value.replace("\\", r"\\").replace('"', r"\"")
             if use_htc_env:
                 htc_envs += f"{name}='{value}' "  # Add single quotes to allow internal spaces
             else:
-                job_exports += f"export {name}='{value}';"
+                # Double quotes, because the shell has to replace variables.
+                job_exports += f'export {name}="{value}";'
 
         # Process above added one trailing space
         if use_htc_env:
@@ -460,15 +464,17 @@ def _translate_command_line(
 
         payload_command = cached_vals["payloadCommand"]
         _LOG.debug("%s payload_command pre-format: %s", gwjob.label, payload_command)
-        payload_command = re.sub("{gwjobCommand}", gwjob_command, payload_command)
-        payload_command = re.sub("{gwjobExports}", job_exports, payload_command)
+        payload_command = payload_command.replace("{gwjobCommand}", gwjob_command)
+        payload_command = payload_command.replace("{gwjobExports}", job_exports)
 
         # Remove newlines
         payload_command = re.sub("\n", "", payload_command)
 
         _LOG.debug("%s payload_command post-format: %s", gwjob.label, payload_command)
 
-        jobcmds["arguments"] = f"-c '{payload_command}'"
+        # Repeated quotes keep the script one argument for HTCondor and reach
+        # the shell as single quotes and double quotes.
+        jobcmds["arguments"] = f"-c '{htc_escape(payload_command)}'"
 
         jobcmds["executable"] = "/bin/bash"
         # Don't need to transfer /bin/bash

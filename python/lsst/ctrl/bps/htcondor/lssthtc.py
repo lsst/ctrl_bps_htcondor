@@ -190,7 +190,7 @@ HTC_VALID_JOB_KEYS = {
     "getenv",
     "notification",
     "notify_user",
-    "concurrency_limit",
+    "concurrency_limits",
     "transfer_executable",
     "transfer_input_files",
     "transfer_output_files",

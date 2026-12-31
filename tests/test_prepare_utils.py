@@ -30,6 +30,7 @@
 import logging
 import os
 import shutil
+import subprocess
 import unittest
 from copy import deepcopy
 from unittest.mock import patch
@@ -153,6 +154,13 @@ class TranslateJobCmdsTestCase(unittest.TestCase):
         remove = "JobStatus == 5 && (NumJobStarts > JobMaxRetries)"
         self.assertEqual(htc_commands["periodic_remove"], remove)
         self.assertEqual(htc_commands["max_retries"], 0)
+
+    def testConcurrencyLimit(self):
+        gwjob = GenericWorkflowJob("concurrencyLimit", "label1", executable=self.gw_exec)
+        gwjob.concurrency_limit = "db_limit"
+        htc_commands = prepare_utils._translate_job_cmds(self.cached_vals, None, gwjob)
+        lssthtc.HTCJob("concurrencyLimit").add_job_cmds(htc_commands)  # Raises for unknown commands.
+        self.assertEqual(htc_commands["concurrency_limits"], "db_limit")
 
     def testProfileJobCommands(self):
         requirement_str = 'Machine == "node01.cluster.local"'
@@ -329,8 +337,28 @@ class TranslateCommandLineTestCase(unittest.TestCase):
             "payloadCommand": "{gwjobExports} {gwjobCommand}",
         }
         jobcmds = prepare_utils._translate_command_line(cached_vals, gw, gwjob)
-        self.assertIn("export TEST_ENV_VAR='${CTRL_BPS_DIR}/tests';", jobcmds["arguments"])
+        self.assertIn('export TEST_ENV_VAR=""${CTRL_BPS_DIR}/tests"";', jobcmds["arguments"])
         self.assertNotIn("environment", jobcmds)
+
+    def testPayloadCommandQuotes(self):
+        # The shell gets the values and arguments unchanged in one script.
+        gw_exec = GenericWorkflowExec("test_exec", "printf")
+        gw, gwjob = self._make_job(executable=gw_exec, arguments="'%s|' \"$ONE\" \"$TWO\" 'visit = 5'")
+        gwjob.environment = {"ONE": "spacey 'quoted' \"value\" \\", "TWO": "<ENV:TEST_BASE>/a b"}
+        cached_vals = {
+            "bpsUseShared": True,
+            "bpsMakeCommand": False,
+            "bpsUseHTCEnvironment": False,
+            "payloadCommand": "{gwjobExports} {gwjobCommand}",
+        }
+        jobcmds = prepare_utils._translate_command_line(cached_vals, gw, gwjob)
+        # Split the arguments like HTCondor, after the outer double quotes.
+        ad = classad.ClassAd({"Arguments": jobcmds["arguments"].replace('""', '"')})
+        arguments = classad.ExprTree("argsToList(Arguments, 2)").eval(ad)
+        result = subprocess.run(
+            ["/bin/bash", *arguments], env={"TEST_BASE": "/base"}, capture_output=True, text=True, check=True
+        )
+        self.assertEqual(result.stdout, "spacey 'quoted' \"value\" \\|/base/a b|visit = 5|")
 
 
 class TranslateDagCmdsTestCase(unittest.TestCase):

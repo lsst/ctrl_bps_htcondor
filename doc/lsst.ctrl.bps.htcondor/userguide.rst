@@ -105,11 +105,10 @@ environment variables can be used.  Some examples:
      MYPATH: "${CTRL_BPS_DIR}/tests"
      DAF_BUTLER_CACHE_DIRECTORY: "/tmp/mgower/daf_cache/{run_number}"
 
-.. note::
+An ``environment`` section can also be inside a site, cluster or pipetask section.
+The `Job Environment`__ section of the **ctrl_bps** documentation tells how the sections are merged.
 
-   The ``environment`` section has to be at the root level.  There is no
-   way to change the environment inside another level (e.g., per site,
-   per cluster, per pipeline task)
+.. __: https://pipelines.lsst.io/v/weekly/modules/lsst.ctrl.bps/quickstart.html#job-environment
 
 
 Overwriting Job Output/Error Files
