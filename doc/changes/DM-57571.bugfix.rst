@@ -1,0 +1,5 @@
+* ``concurrencyLimit`` now reaches HTCondor, as ``concurrency_limits``.
+* With ``bpsMakeCommand: false``, values of the environment and arguments can contain spaces and quotes.
+  Before, a space ended the script before the payload started, and the job counted as successful.
+  Quotes that were added as a workaround have to be removed, and a ``~`` in a value of the environment is no longer expanded.
+* A restart of a run submitted with ``bpsBatchSubmission`` runs the failed ordering groups again.

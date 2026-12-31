@@ -1,0 +1,1 @@
+Described that an ``environment`` section can be inside a site, cluster or pipetask section.
