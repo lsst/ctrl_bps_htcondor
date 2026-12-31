@@ -96,14 +96,20 @@ jobs:
       - name: Test Matrix Passed
         run: echo "Testing Matrix has passed."
 
+  check-changes:
+    if: startsWith(github.ref, 'refs/tags/')
+    uses: lsst/rubin_workflows/.github/workflows/check_changes.yaml@main
+
   pypi:
 
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
-    needs: [test]
-    if: startsWith(github.ref, 'refs/tags/')
+    needs: [test, check-changes]
+    if: >-
+      startsWith(github.ref, 'refs/tags/')
+      && (! startsWith(github.ref, 'refs/tags/w.') || needs.check-changes.outputs.skip == 'false')
 
     steps:
       - name: Checkout Repository
