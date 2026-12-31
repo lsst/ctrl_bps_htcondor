@@ -433,7 +433,7 @@ class RestartTestCase(unittest.TestCase):
     @patch("lsst.ctrl.bps.htcondor.htcondor_service.condor_q")
     @patch("lsst.ctrl.bps.htcondor.htcondor_service._wms_id_to_dir")
     def testBatchSubmission(self, mock_to_dir, mock_condor_q, mock_create, mock_submit):
-        """Restart failed groups if there is a control DAG."""
+        # Failed groups are restarted if there is a control DAG.
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
             path = Path(tmpdir).resolve() / "submit"
             shutil.copytree(f"{TESTDIR}/data/group_failed_1", path)
