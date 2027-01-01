@@ -9,6 +9,9 @@ on:
 env:
   UV_FROZEN: "1"
 
+permissions:
+  contents: read
+
 jobs:
   build_sphinx_docs:
     runs-on: ubuntu-latest
@@ -18,6 +21,7 @@ jobs:
         with:
           # Need to clone everything to embed the version.
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
